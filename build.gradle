@@ -13,35 +13,33 @@ buildscript {
 
 apply plugin: 'net.minecraftforge.gradle.forge'
 
-version = "4.1.0"
-group = "com.autobazaar"
-archivesBaseName = "AutoBazaarCrafter"
+version = "6.1.0"
+group = "com.helox.fpmod"
+archivesBaseName = "FakepixelSuite"
 
 sourceCompatibility = targetCompatibility = 1.8
+
+compileJava {
+    sourceCompatibility = targetCompatibility = 1.8
+    options.encoding = 'UTF-8'
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        name = "forge"
+        url = "https://maven.minecraftforge.net"
+    }
+    maven {
+        name = "minecraft"
+        url = "https://libraries.minecraft.net"
+    }
+}
 
 minecraft {
     version = "1.8.9-11.15.1.2318-1.8.9"
     runDir = "run"
     mappings = "stable_22"
-}
-
-repositories {
-    mavenCentral()
-    maven { url = "https://libraries.minecraft.net" }
-    maven { url = "https://maven.minecraftforge.net" }
-}
-
-sourceSets {
-    main {
-        java {
-            srcDirs = ['.']
-            include '*.java'
-        }
-        resources {
-            srcDirs = ['.']
-            include 'mcmod.info'
-        }
-    }
 }
 
 processResources {
@@ -51,5 +49,9 @@ processResources {
     from(sourceSets.main.resources.srcDirs) {
         include 'mcmod.info'
         expand 'version': project.version, 'mcversion': project.minecraft.version
+    }
+
+    from(sourceSets.main.resources.srcDirs) {
+        exclude 'mcmod.info'
     }
 }
