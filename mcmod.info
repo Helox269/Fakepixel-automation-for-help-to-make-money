@@ -1,0 +1,10 @@
+[
+  {
+    "modid": "autobazaarcrafter",
+    "name": "AutoBazaarCrafter",
+    "description": "Universal Bazaar auto-buy, Quick Craft, scanner, and auto-sell mod for Forge 1.8.9.",
+    "version": "4.1.0",
+    "mcversion": "1.8.9",
+    "authorList": ["Helox269"]
+  }
+]
