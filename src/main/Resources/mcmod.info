@@ -1,0 +1,16 @@
+[
+  {
+    "modid": "fpmod",
+    "name": "Fakepixel All-in-One Suite",
+    "description": "All-in-one Fakepixel SkyBlock utility suite with AutoBazaarCrafter, Bazaar/AH scanners, Farming, Mining, Dungeon ESP, and AutoHOTM.",
+    "version": "6.1.0",
+    "mcversion": "1.8.9",
+    "url": "",
+    "updateUrl": "",
+    "authorList": ["Helox"],
+    "credits": "",
+    "logoFile": "",
+    "screenshots": [],
+    "dependencies": []
+  }
+]
