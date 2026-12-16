@@ -19,17 +19,14 @@ jobs:
           java-version: '8'
           distribution: 'temurin'
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '4.10.3'
-          cache-disabled: true
-
       - name: Build Mod JAR
-        run: gradle build --no-daemon
+        run: |
+          curl -sL https://services.gradle.org/distributions/gradle-4.10.3-bin.zip -o gradle.zip
+          unzip -q gradle.zip -d /tmp/gradle
+          /tmp/gradle/gradle-4.10.3/bin/gradle build --no-daemon
 
       - name: Upload Mod Artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: AutoBazaarCrafter-1.8.9
           path: |
