@@ -3,7 +3,19 @@ package com.helox.fpmod;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import net.minecraft.block.Block;
+import net.minecraft.block.BlockCarpet;
+import net.minecraft.block.BlockDoor;
+import net.minecraft.block.BlockFence;
+import net.minecraft.block.BlockFenceGate;
+import net.minecraft.block.BlockPane;
+import net.minecraft.block.BlockRailBase;
+import net.minecraft.block.BlockSlab;
+import net.minecraft.block.BlockSnow;
+import net.minecraft.block.BlockStairs;
 import net.minecraft.block.BlockStone;
+import net.minecraft.block.BlockTrapDoor;
+import net.minecraft.block.BlockWall;
+import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
@@ -82,6 +94,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Random;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -92,7 +105,7 @@ public class FakepixelSuite {
 
     public static final String MODID = "fpmod";
     public static final String NAME = "Fakepixel All-in-One Suite";
-    public static final String VERSION = "6.4.0";
+    public static final String VERSION = "6.7.0";
 
     private static final Minecraft mc = Minecraft.getMinecraft();
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -200,7 +213,7 @@ public class FakepixelSuite {
     private static long lastTitaniumPingMs = 0L;
 
     // =========================================================================
-    // MODULE 6: AUTO HOTM & COMMISSION BOT STATE (v6.4.0)
+    // MODULE 6: AUTO HOTM & COMMISSION BOT STATE (v6.7.0)
     // =========================================================================
     private enum HotmState {
         IDLE,
@@ -235,10 +248,103 @@ public class FakepixelSuite {
     private static HotmState hotmState = HotmState.IDLE;
     private static final List<CommissionTask> trackedCommissions = new ArrayList<CommissionTask>();
     private static final Map<BlockPos, Long> blacklistedBlocks = new HashMap<BlockPos, Long>();
+    private static final Map<BlockPos, Long> blacklistedNavNodes = new HashMap<BlockPos, Long>();
+    private static List<BlockPos> activeAStarPath = new ArrayList<BlockPos>();
+    private static int activeAStarIndex = 0;
+    private static BlockPos activeAStarGoal = null;
+    private static int activeAStarAgeTicks = 0;
+    private static int activeAStarFailCount = 0;
+    private static String currentScoreboardZone = "";
+
+    // Macro Road Graph & Standalone /fpmod goto state (v6.7.0)
+    private static List<Waypoint> activeMacroChain = new ArrayList<Waypoint>();
+    private static int activeMacroIndex = 0;
+    private static String activeMacroTargetZone = "";
+    private static boolean gotoActive = false;
+    private static String gotoTargetLabel = "";
+    private static BlockPos gotoTargetPos = null;
+    private static int navProgressTickCounter = 0;
+    private static double navAnchorX = 0.0;
+    private static double navAnchorY = 0.0;
+    private static double navAnchorZ = 0.0;
+    private static int navNoProgressTicks = 0;
+    private static boolean forgeWarpAttemptedForZone = false;
+
+    private static class MacroNode {
+        final String id;
+        final String zoneName;
+        final int x, y, z;
+        final List<String> neighbors;
+
+        MacroNode(String id, String zoneName, int x, int y, int z, String... neighbors) {
+            this.id = id;
+            this.zoneName = zoneName;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.neighbors = Arrays.asList(neighbors);
+        }
+    }
+
+    private static final Map<String, MacroNode> DWARVEN_GRAPH = new LinkedHashMap<String, MacroNode>();
+    static {
+        addMacro("lift", "The Lift", -48, 200, -122, "village_entry");
+        addMacro("village_entry", "Dwarven Village", -12, 200, -122, "lift", "village_center");
+        addMacro("village_center", "Dwarven Village", 0, 199, -100, "village_entry", "crossroads");
+        addMacro("crossroads", "Dwarven Village", 10, 200, -82, "village_center", "gates", "lava_entry", "palace_bridge");
+        addMacro("gates", "Gates to the Mines", -14, 194, -68, "crossroads", "rampart_upper");
+        addMacro("rampart_upper", "Rampart's Quarry", -23, 175, -55, "gates", "forge", "upper_mines", "rampart_mid");
+        addMacro("rampart_mid", "Rampart's Quarry", -48, 155, -22, "rampart_upper", "rampart_quarry", "forge_basin");
+        addMacro("lava_entry", "Lava Springs", 38, 198, -48, "crossroads", "lava_springs");
+        addMacro("lava_springs", "Lava Springs", 60, 197, -15, "lava_entry", "palace_bridge", "cliffside_east");
+        addMacro("palace_bridge", "Palace Bridge", 80, 196, -30, "crossroads", "lava_springs", "royal_upper");
+        addMacro("royal_upper", "Royal Mines", 125, 174, 10, "palace_bridge", "royal_mines");
+        addMacro("forge", "The Forge", 0, 148, -60, "rampart_upper", "forge_basin");
+        addMacro("forge_basin", "The Forge", 0, 147, -8, "forge", "rampart_mid", "rampart_quarry", "cliffside_west", "divan_gateway");
+        addMacro("rampart_quarry", "Rampart's Quarry", -66, 141, 10, "forge_basin", "rampart_mid", "upper_mines", "far_reserve");
+        addMacro("upper_mines", "Upper Mines", -112, 170, -70, "rampart_upper", "rampart_quarry");
+        addMacro("far_reserve", "Far Reserve", -155, 151, 20, "rampart_quarry", "goblin_entry");
+        addMacro("goblin_entry", "Goblin Burrows", -140, 145, 90, "far_reserve", "goblin_burrows");
+        addMacro("goblin_burrows", "Goblin Burrows", -135, 146, 142, "goblin_entry");
+        addMacro("cliffside_west", "Cliffside Veins", 25, 136, 20, "forge_basin", "cliffside_veins");
+        addMacro("cliffside_veins", "Cliffside Veins", 45, 128, 40, "cliffside_west", "cliffside_east", "divan_gateway");
+        addMacro("cliffside_east", "Cliffside Veins", 80, 148, 30, "cliffside_veins", "royal_mines", "lava_springs");
+        addMacro("royal_mines", "Royal Mines", 130, 154, 30, "cliffside_east", "royal_upper");
+        addMacro("divan_gateway", "Divan's Gateway", 0, 128, 88, "forge_basin", "cliffside_veins", "great_ice_wall");
+        addMacro("great_ice_wall", "Great Ice Wall", 0, 130, 155, "divan_gateway", "base_camp");
+        addMacro("base_camp", "Dwarven Base Camp", 0, 120, 200, "great_ice_wall", "glacite_tunnels");
+        addMacro("glacite_tunnels", "Glacite Tunnels", 0, 118, 250, "base_camp");
+    }
+
+    private static void addMacro(String id, String zoneName, int x, int y, int z, String... neighbors) {
+        DWARVEN_GRAPH.put(id, new MacroNode(id, zoneName, x, y, z, neighbors));
+    }
+
+    private static class PathNode implements Comparable<PathNode> {
+        final BlockPos pos;
+        final PathNode parent;
+        final double g;
+        final double h;
+        final double f;
+
+        PathNode(BlockPos pos, PathNode parent, double g, double h) {
+            this.pos = pos;
+            this.parent = parent;
+            this.g = g;
+            this.h = h;
+            this.f = g + h;
+        }
+
+        @Override
+        public int compareTo(PathNode o) {
+            int c = Double.compare(this.f, o.f);
+            if (c != 0) return c;
+            return Double.compare(this.h, o.h);
+        }
+    }
     private static CommissionTask activeComm = null;
     private static String activeCommType = "";
     private static String activeCommZone = "";
-    private static int activeRouteNodeIndex = 0;
     private static BlockPos hotmTargetBlock = null;
     private static BlockPos hotmSeekBlock = null;
     private static BlockPos hotmTargetChest = null;
@@ -247,7 +353,6 @@ public class FakepixelSuite {
     private static int hotmStuckTicks = 0;
     private static int hotmMiningTicks = 0;
     private static int hotmChestTicks = 0;
-    private static int hotmChestStuckTicks = 0;
     private static int hotmCombatIdleTicks = 0;
     private static int hotmScanRetries = 0;
     private static int hotmGuiClicks = 0;
@@ -268,6 +373,8 @@ public class FakepixelSuite {
     private static long lastPickaxeAbilityMs = 0L;
     private static long pickaxeAbilityCooldownMs = 122000L;
     private static long lastWarpMs = 0L;
+    private static int hotmMiningEmptyScans = 0;
+    private static long lastFuelCheckMs = 0L;
     private static int lastFuelPct = -1;
     private static boolean warnedLowFuel = false;
     private static String activeDwarvenEvent = "";
@@ -314,7 +421,7 @@ public class FakepixelSuite {
             draggingHud = false;
             saveConfig();
         }
-        if (event.gui != null && (config.farmingEnabled || config.hotmEnabled || miningHoldingAttack)) {
+        if (event.gui != null && (config.farmingEnabled || config.hotmEnabled || gotoActive || miningHoldingAttack)) {
             releaseMovementKeys();
             miningHoldingAttack = false;
         }
@@ -400,6 +507,13 @@ public class FakepixelSuite {
             hotmTargetChest = null;
             hotmTargetMob = null;
         }
+        if (!"goto".equals(keepModule) && gotoActive) {
+            gotoActive = false;
+            gotoTargetPos = null;
+            gotoTargetLabel = "";
+            clearMacroChain();
+            clearAStarPath();
+        }
         if (miningHoldingAttack) {
             miningHoldingAttack = false;
         }
@@ -434,16 +548,22 @@ public class FakepixelSuite {
             hotmStuckTicks = 0;
             hotmMiningTicks = 0;
             hotmChestTicks = 0;
-            hotmChestStuckTicks = 0;
             hotmCombatIdleTicks = 0;
             hotmScanRetries = 0;
             hotmGuiClicks = 0;
             hotmGuiWaitTicks = 0;
             hotmTreeScrolled = false;
             hotmHudRefreshTicks = 0;
-            activeRouteNodeIndex = 0;
             warnedLowFuel = false;
+            hotmMiningEmptyScans = 0;
+            lastFuelCheckMs = 0L;
             blacklistedBlocks.clear();
+            blacklistedNavNodes.clear();
+            clearAStarPath();
+            clearMacroChain();
+            gotoActive = false;
+            forgeWarpAttemptedForZone = false;
+            currentScoreboardZone = "";
             if (mc.thePlayer != null) {
                 lastHotmX = mc.thePlayer.posX;
                 lastHotmZ = mc.thePlayer.posZ;
@@ -459,6 +579,8 @@ public class FakepixelSuite {
             hotmGuiClicks = 0;
             hotmGuiWaitTicks = 0;
             hotmTreeScrolled = false;
+            clearMacroChain();
+            clearAStarPath();
             releaseMovementKeys();
         }
         saveConfig();
@@ -511,6 +633,11 @@ public class FakepixelSuite {
         hotmGuiClicks = 0;
         hotmGuiWaitTicks = 0;
         hotmTreeScrolled = false;
+        gotoActive = false;
+        gotoTargetPos = null;
+        gotoTargetLabel = "";
+        clearMacroChain();
+        clearAStarPath();
         miningHoldingAttack = false;
         releaseMovementKeys();
         saveConfig();
@@ -526,19 +653,25 @@ public class FakepixelSuite {
         KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), false);
         KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), false);
         KeyBinding.setKeyBindState(mc.gameSettings.keyBindSneak.getKeyCode(), false);
+        if (mc.thePlayer != null) mc.thePlayer.setSprinting(false);
     }
 
     @SubscribeEvent
     public void onWorldUnload(WorldEvent.Unload event) {
-        if (config.abcEnabled || config.farmingEnabled || config.hotmEnabled || miningHoldingAttack) {
+        if (config.abcEnabled || config.farmingEnabled || config.hotmEnabled || gotoActive || miningHoldingAttack) {
             config.abcEnabled = false;
             config.farmingEnabled = false;
             config.hotmEnabled = false;
+            gotoActive = false;
+            gotoTargetPos = null;
+            gotoTargetLabel = "";
             abcState = AbcState.IDLE;
             hotmState = HotmState.IDLE;
             miningHoldingAttack = false;
             releaseMovementKeys();
         }
+        clearMacroChain();
+        clearAStarPath();
         farmInitialized = false;
         pendingGuiScreen = null;
         pendingHotmUpgrade = false;
@@ -550,6 +683,8 @@ public class FakepixelSuite {
         activeWindDirection = "";
         dwarvenEventExpireMs = 0L;
         lastFuelPct = -1;
+        lastFuelCheckMs = 0L;
+        hotmMiningEmptyScans = 0;
         cachedEspBlocks.clear();
         alertedAuctions.clear();
         profitableBazaarSlots.clear();
@@ -571,6 +706,12 @@ public class FakepixelSuite {
     public void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         if (mc.thePlayer == null || mc.theWorld == null || mc.playerController == null) return;
+
+        // Global safety stop on player death
+        if (mc.thePlayer.isDead && (config.abcEnabled || config.farmingEnabled || config.hotmEnabled || gotoActive || miningHoldingAttack)) {
+            emergencyStopAll("Automation paused (player died).");
+            return;
+        }
 
         // Deferred GUI open so client commands run from GuiChat are never immediately closed
         if (pendingGuiScreen != null) {
@@ -619,6 +760,84 @@ public class FakepixelSuite {
         // Module 6: Auto HOTM & Commission Bot
         if (config.hotmEnabled) {
             tickAutoHOTM();
+        } else if (gotoActive) {
+            tickStandaloneGoto();
+        }
+    }
+
+    private void tickStandaloneGoto() {
+        if (mc.currentScreen != null) {
+            releaseMovementKeys();
+            return;
+        }
+        if (gotoTargetPos == null) {
+            gotoActive = false;
+            clearMacroChain();
+            clearAStarPath();
+            releaseMovementKeys();
+            return;
+        }
+        currentScoreboardZone = getCurrentScoreboardZone();
+        if (!gotoTargetLabel.isEmpty() && isInTargetZone(gotoTargetLabel)
+                && mc.thePlayer.getDistance(gotoTargetPos.getX() + 0.5, gotoTargetPos.getY(), gotoTargetPos.getZ() + 0.5) < 28.0) {
+            gotoActive = false;
+            clearMacroChain();
+            clearAStarPath();
+            releaseMovementKeys();
+            sendMsg(EnumChatFormatting.GREEN + "[Goto] Arrived at " + gotoTargetLabel + "!");
+            return;
+        }
+
+        BlockPos stepGoal = gotoTargetPos;
+        double tol = 3.5;
+        if (!activeMacroChain.isEmpty() && activeMacroIndex < activeMacroChain.size()) {
+            if (activeMacroIndex < activeMacroChain.size() - 1) {
+                Waypoint curMw = activeMacroChain.get(activeMacroIndex);
+                double bestD = mc.thePlayer.getDistance(curMw.x + 0.5, curMw.y, curMw.z + 0.5);
+                for (int k = activeMacroIndex + 1; k < activeMacroChain.size(); k++) {
+                    Waypoint cand = activeMacroChain.get(k);
+                    double cd = mc.thePlayer.getDistance(cand.x + 0.5, cand.y, cand.z + 0.5);
+                    if (cd + 6.0 < bestD) {
+                        bestD = cd;
+                        activeMacroIndex = k;
+                        clearAStarPath();
+                    }
+                }
+            }
+            Waypoint mw = activeMacroChain.get(activeMacroIndex);
+            double md = mc.thePlayer.getDistance(mw.x + 0.5, mw.y, mw.z + 0.5);
+            if (md <= 4.2 && activeMacroIndex + 1 < activeMacroChain.size()) {
+                activeMacroIndex++;
+                clearAStarPath();
+                mw = activeMacroChain.get(activeMacroIndex);
+            }
+            stepGoal = new BlockPos(mw.x, mw.y, mw.z);
+            tol = (activeMacroIndex + 1 < activeMacroChain.size()) ? 4.2 : 3.5;
+        }
+
+        int status = followAStarPath(stepGoal, tol, false);
+        if (status == 1) {
+            if (!activeMacroChain.isEmpty() && activeMacroIndex + 1 < activeMacroChain.size()) {
+                activeMacroIndex++;
+                clearAStarPath();
+            } else {
+                gotoActive = false;
+                clearMacroChain();
+                clearAStarPath();
+                releaseMovementKeys();
+                sendMsg(EnumChatFormatting.GREEN + "[Goto] Arrived at " + (gotoTargetLabel.isEmpty() ? stepGoal.toString() : gotoTargetLabel) + "!");
+            }
+        } else if (status == -1) {
+            if (!activeMacroChain.isEmpty() && activeMacroIndex + 1 < activeMacroChain.size()) {
+                activeMacroIndex++;
+                clearAStarPath();
+            } else {
+                gotoActive = false;
+                clearMacroChain();
+                clearAStarPath();
+                releaseMovementKeys();
+                sendMsg(EnumChatFormatting.RED + "[Goto] Could not find an unobstructed path to " + gotoTargetLabel + ".");
+            }
         }
     }
 
@@ -773,6 +992,11 @@ public class FakepixelSuite {
                             return;
                         }
                     }
+                } else if (buyTitle.contains("bazaar") && abcCategoryIndex >= BAZAAR_CATEGORY_SLOTS.length) {
+                    abcCategoryIndex = 0;
+                    mc.thePlayer.closeScreen();
+                    transitionAbcState(AbcState.OPEN_BAZAAR, delay + 8);
+                    return;
                 }
                 abcTickCooldown = delay;
                 break;
@@ -1330,6 +1554,10 @@ public class FakepixelSuite {
                 || (b == Blocks.stained_hardened_clay && meta == 9);
         boolean isTitanium = (b == Blocks.stone && state.getValue(BlockStone.VARIANT) == BlockStone.EnumType.DIORITE_SMOOTH);
         boolean isHardStone = (b == Blocks.stone && state.getValue(BlockStone.VARIANT) == BlockStone.EnumType.STONE);
+        boolean isUmber = (b == Blocks.hardened_clay) || (b == Blocks.red_sandstone)
+                || (b == Blocks.stained_hardened_clay && meta == 12);
+        boolean isTungsten = (b == Blocks.clay) || (b == Blocks.cobblestone);
+        boolean isGlacite = (b == Blocks.packed_ice);
 
         if ("GEM_RUBY".equals(filter)) return isGemBlock && meta == 14;
         if ("GEM_AMBER".equals(filter)) return isGemBlock && meta == 1;
@@ -1342,7 +1570,10 @@ public class FakepixelSuite {
         if ("MITHRIL".equals(filter)) return isMithril;
         if ("TITANIUM".equals(filter)) return isTitanium;
         if ("HARD_STONE".equals(filter)) return isHardStone;
-        return isGemBlock || isMithril || isTitanium;
+        if ("UMBER".equals(filter)) return isUmber;
+        if ("TUNGSTEN".equals(filter)) return isTungsten;
+        if ("GLACITE".equals(filter)) return isGlacite;
+        return isGemBlock || isMithril || isTitanium || isGlacite;
     }
 
     private boolean isValidMiningTargetForComm(IBlockState state, String commType) {
@@ -1477,6 +1708,16 @@ public class FakepixelSuite {
             }
         }
 
+        // Global emergency pause on death, hub evacuation, or server reboot for ALL active automation
+        if (config.abcEnabled || config.farmingEnabled || config.hotmEnabled || gotoActive || miningHoldingAttack) {
+            if (clean.contains("you died") || clean.contains("warped to the hub")
+                    || clean.contains("evacuating to hub") || clean.contains("server is rebooting")
+                    || clean.contains("this server will restart")) {
+                emergencyStopAll("Automation paused (death, hub warp, or server reboot detected).");
+                return;
+            }
+        }
+
         if (!config.hotmEnabled || mc.thePlayer == null || mc.theWorld == null) return;
 
         // Treasure chest uncovered during Powder Grinding or Chest Looter commission
@@ -1486,7 +1727,6 @@ public class FakepixelSuite {
             if (chest != null) {
                 hotmTargetChest = chest;
                 hotmChestTicks = 0;
-                hotmChestStuckTicks = 0;
                 hotmState = HotmState.LOOT_CHEST;
                 releaseMovementKeys();
                 sendMsg(EnumChatFormatting.GOLD + "[HOTM] Treasure chest detected! Looting...");
@@ -1497,7 +1737,6 @@ public class FakepixelSuite {
                 || clean.contains("chest disappeared"))) {
             if (hotmTargetChest != null) addLootedChest(hotmTargetChest);
             hotmTargetChest = null;
-            hotmChestStuckTicks = 0;
             releaseMovementKeys();
             hotmState = HotmState.POWDER_GRIND;
             return;
@@ -1517,17 +1756,18 @@ public class FakepixelSuite {
             hotmGuiWaitTicks = 0;
             hotmTargetBlock = null;
             hotmSeekBlock = null;
+            hotmMiningEmptyScans = 0;
+            clearMacroChain();
+            clearAStarPath();
             releaseMovementKeys();
         } else if (clean.contains("heart of the mountain") && (clean.contains("tier") || clean.contains("level up"))) {
             sendMsg(EnumChatFormatting.LIGHT_PURPLE + "[AutoHOTM] HOTM Level-Up detected! Scheduling /hotm unlock...");
             pendingHotmUpgrade = true;
-        } else if (clean.contains("you died") || clean.contains("warped to the hub")) {
-            emergencyStopAll("AutoHOTM paused (death or warp to hub detected).");
         }
     }
 
     // =========================================================================
-    // MODULE 6: AUTO HOTM & COMMISSION BOT (v6.4.0)
+    // MODULE 6: AUTO HOTM & COMMISSION BOT (v6.7.0)
     // =========================================================================
     private void tickAutoHOTM() {
         if (hotmStartTimeMs == 0L) hotmStartTimeMs = System.currentTimeMillis();
@@ -1546,6 +1786,8 @@ public class FakepixelSuite {
             if (hotmHudRefreshTicks >= 20) {
                 hotmHudRefreshTicks = 0;
                 purgeExpiredBlacklistedBlocks();
+                purgeExpiredNavNodes();
+                currentScoreboardZone = getCurrentScoreboardZone();
                 parseWindDirectionFromScoreboard();
                 if (!config.hotmPowderGrindMode) {
                     refreshActiveCommissionProgress();
@@ -1582,6 +1824,8 @@ public class FakepixelSuite {
             hotmGuiClicks = 0;
             hotmGuiWaitTicks = 0;
             hotmTreeScrolled = false;
+            clearMacroChain();
+            clearAStarPath();
             releaseMovementKeys();
             mc.thePlayer.sendChatMessage("/hotm");
             pendingHotmUpgrade = false;
@@ -1726,6 +1970,9 @@ public class FakepixelSuite {
                     hotmGuiWaitTicks = 0;
                     hotmTargetBlock = null;
                     hotmSeekBlock = null;
+                    hotmMiningEmptyScans = 0;
+                    clearMacroChain();
+                    clearAStarPath();
                     releaseMovementKeys();
                 }
                 return;
@@ -1776,10 +2023,12 @@ public class FakepixelSuite {
             activeComm = best;
             activeCommType = best.type;
             activeCommZone = best.zone;
-            activeRouteNodeIndex = 0;
             hotmScanRetries = 0;
             hotmStuckTicks = 0;
             hotmCombatIdleTicks = 0;
+            forgeWarpAttemptedForZone = false;
+            clearMacroChain();
+            clearAStarPath();
             lastHotmX = mc.thePlayer.posX;
             lastHotmZ = mc.thePlayer.posZ;
             if (mc.currentScreen != null) mc.thePlayer.closeScreen();
@@ -1857,80 +2106,144 @@ public class FakepixelSuite {
             return;
         }
 
-        Waypoint targetWp = null;
-        List<Waypoint> route = config.zoneRoutes.get(activeCommZone);
-        if (route != null && !route.isEmpty()) {
-            if (activeRouteNodeIndex >= 0 && activeRouteNodeIndex < route.size()) {
-                targetWp = route.get(activeRouteNodeIndex);
-            }
-        } else if (!activeCommZone.isEmpty()) {
-            targetWp = config.zoneWaypoints.get(activeCommZone);
-        }
-
-        if (targetWp == null) {
-            releaseMovementKeys();
-            enterCommissionTaskState();
-            return;
-        }
-
-        double dist = mc.thePlayer.getDistance(targetWp.x + 0.5, targetWp.y, targetWp.z + 0.5);
-        double arrivalDist = (route != null && activeRouteNodeIndex < route.size() - 1) ? 3.5 : 5.5;
-        if (dist <= arrivalDist) {
-            if (route != null && activeRouteNodeIndex + 1 < route.size()) {
-                activeRouteNodeIndex++;
-                hotmStuckTicks = 0;
-                lastHotmX = mc.thePlayer.posX;
-                lastHotmZ = mc.thePlayer.posZ;
-                return;
-            }
+        // Check scoreboard first: if already inside the commission's zone, start mining/combat immediately!
+        currentScoreboardZone = getCurrentScoreboardZone();
+        if (!activeCommZone.isEmpty() && isInTargetZone(activeCommZone)) {
+            clearMacroChain();
+            clearAStarPath();
             releaseMovementKeys();
             hotmStuckTicks = 0;
+            activeAStarFailCount = 0;
+            forgeWarpAttemptedForZone = false;
             enterCommissionTaskState();
             return;
         }
 
-        smoothLookAt(targetWp.x + 0.5, targetWp.y + 1.2, targetWp.z + 0.5);
-        if (!isSafeAhead()) {
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), false);
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindSneak.getKeyCode(), true);
-            hotmStuckTicks += 3;
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), (hotmStuckTicks / 20) % 2 == 0);
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), (hotmStuckTicks / 20) % 2 == 1);
-        } else {
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindSneak.getKeyCode(), false);
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), true);
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), mc.thePlayer.isCollidedHorizontally);
+        if (activeCommZone.isEmpty()) {
+            clearMacroChain();
+            clearAStarPath();
+            releaseMovementKeys();
+            enterCommissionTaskState();
+            return;
         }
 
-        double moved = Math.hypot(mc.thePlayer.posX - lastHotmX, mc.thePlayer.posZ - lastHotmZ);
-        lastHotmX = mc.thePlayer.posX;
-        lastHotmZ = mc.thePlayer.posZ;
-        if (moved < 0.03) {
-            hotmStuckTicks++;
-            if (hotmStuckTicks > 35) {
-                KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), true);
-                KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), (hotmStuckTicks / 15) % 2 == 0);
-                KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), (hotmStuckTicks / 15) % 2 == 1);
-            }
-            if (hotmStuckTicks > 110) {
-                releaseMovementKeys();
-                hotmStuckTicks = 0;
-                if (config.hotmAutoWarp && System.currentTimeMillis() - lastWarpMs > 20000L) {
+        // Smart /warp forge shortcut when player is far up at The Lift/Village and target is in lower Dwarven Mines
+        if (config.hotmAutoWarp && !forgeWarpAttemptedForZone && !isCrystalHollowsZone(activeCommZone)
+                && !"Lava Springs".equals(activeCommZone)
+                && System.currentTimeMillis() - lastWarpMs > 15000L) {
+            Waypoint finalDest = getFinalDestinationForZone(activeCommZone);
+            if (finalDest != null) {
+                double playerDist = mc.thePlayer.getDistance(finalDest.x + 0.5, finalDest.y, finalDest.z + 0.5);
+                double forgeDist = Math.sqrt(Math.pow(finalDest.x - 0.0, 2) + Math.pow(finalDest.y - 148.0, 2) + Math.pow(finalDest.z + 60.0, 2));
+                if (playerDist > forgeDist + 45.0 && mc.thePlayer.posY > 175.0) {
+                    forgeWarpAttemptedForZone = true;
                     lastWarpMs = System.currentTimeMillis();
-                    activeRouteNodeIndex = 0;
-                    String warpCmd = isCrystalHollowsZone(activeCommZone) ? "/warp nucleus" : "/warp forge";
-                    sendMsg(EnumChatFormatting.YELLOW + "[AutoHOTM] Stuck navigating - using " + warpCmd + " to reset path.");
-                    mc.thePlayer.sendChatMessage(warpCmd);
-                    hotmTickCooldown = 40;
-                } else {
-                    sendMsg(EnumChatFormatting.YELLOW + "[AutoHOTM] Stuck navigating to " + activeCommZone + " - starting task here.");
-                    enterCommissionTaskState();
+                    clearMacroChain();
+                    clearAStarPath();
+                    releaseMovementKeys();
+                    sendMsg(EnumChatFormatting.AQUA + "[AutoHOTM] Using /warp forge shortcut toward " + activeCommZone + "...");
+                    mc.thePlayer.sendChatMessage("/warp forge");
+                    hotmTickCooldown = 35;
+                    return;
                 }
             }
-        } else {
+        }
+
+        // Build or reuse navigation chain: custom user addnode route > built-in Dwarven Macro Graph > direct waypoint
+        if (!activeCommZone.equals(activeMacroTargetZone) || activeMacroChain.isEmpty()) {
+            buildNavigationChainForZone(activeCommZone);
+        }
+
+        if (activeMacroChain.isEmpty()) {
+            clearAStarPath();
+            releaseMovementKeys();
+            enterCommissionTaskState();
+            return;
+        }
+
+        // Skip ahead to any closer node already ahead in the chain so we never backtrack
+        if (activeMacroIndex < activeMacroChain.size() - 1) {
+            double bestDist = mc.thePlayer.getDistance(
+                    activeMacroChain.get(activeMacroIndex).x + 0.5,
+                    activeMacroChain.get(activeMacroIndex).y,
+                    activeMacroChain.get(activeMacroIndex).z + 0.5
+            );
+            for (int k = activeMacroIndex + 1; k < activeMacroChain.size(); k++) {
+                Waypoint cand = activeMacroChain.get(k);
+                double cd = mc.thePlayer.getDistance(cand.x + 0.5, cand.y, cand.z + 0.5);
+                if (cd + 6.0 < bestDist) {
+                    bestDist = cd;
+                    activeMacroIndex = k;
+                    clearAStarPath();
+                }
+            }
+        }
+
+        if (activeMacroIndex >= activeMacroChain.size()) {
+            clearMacroChain();
+            clearAStarPath();
+            releaseMovementKeys();
+            enterCommissionTaskState();
+            return;
+        }
+
+        Waypoint targetWp = activeMacroChain.get(activeMacroIndex);
+        boolean isLastNode = (activeMacroIndex >= activeMacroChain.size() - 1);
+        double arrivalDist = isLastNode ? 5.5 : 4.2;
+        double dist = mc.thePlayer.getDistance(targetWp.x + 0.5, targetWp.y, targetWp.z + 0.5);
+        if (dist <= arrivalDist) {
+            if (!isLastNode) {
+                activeMacroIndex++;
+                clearAStarPath();
+                hotmStuckTicks = 0;
+                activeAStarFailCount = 0;
+                return;
+            }
+            clearMacroChain();
+            clearAStarPath();
+            releaseMovementKeys();
             hotmStuckTicks = 0;
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), false);
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), false);
+            activeAStarFailCount = 0;
+            forgeWarpAttemptedForZone = false;
+            enterCommissionTaskState();
+            return;
+        }
+
+        int navStatus = followAStarPath(new BlockPos(targetWp.x, targetWp.y, targetWp.z), arrivalDist, false);
+        if (navStatus == 1) {
+            if (!isLastNode) {
+                activeMacroIndex++;
+                clearAStarPath();
+                hotmStuckTicks = 0;
+                return;
+            }
+            clearMacroChain();
+            clearAStarPath();
+            releaseMovementKeys();
+            forgeWarpAttemptedForZone = false;
+            enterCommissionTaskState();
+        } else if (navStatus == -1) {
+            releaseMovementKeys();
+            clearAStarPath();
+            hotmStuckTicks = 0;
+            if (!isLastNode) {
+                activeMacroIndex++;
+                hotmTickCooldown = 6;
+                return;
+            }
+            if (config.hotmAutoWarp && System.currentTimeMillis() - lastWarpMs > 20000L) {
+                lastWarpMs = System.currentTimeMillis();
+                clearMacroChain();
+                activeAStarFailCount = 0;
+                String warpCmd = isCrystalHollowsZone(activeCommZone) ? "/warp nucleus" : "/warp forge";
+                sendMsg(EnumChatFormatting.YELLOW + "[AutoHOTM] Path blocked - using " + warpCmd + " to reroute.");
+                mc.thePlayer.sendChatMessage(warpCmd);
+                hotmTickCooldown = 40;
+            } else {
+                sendMsg(EnumChatFormatting.YELLOW + "[AutoHOTM] Cannot path further to " + activeCommZone + " - searching nearby.");
+                clearMacroChain();
+                enterCommissionTaskState();
+            }
         }
     }
 
@@ -1946,6 +2259,7 @@ public class FakepixelSuite {
             immediate = findBestMiningBlock("MITHRIL", 4);
         }
         if (immediate != null) {
+            clearAStarPath();
             releaseMovementKeys();
             hotmTargetBlock = immediate;
             hotmSeekBlock = null;
@@ -1959,20 +2273,21 @@ public class FakepixelSuite {
                 || !mc.theWorld.isBlockLoaded(hotmSeekBlock)
                 || !isValidMiningTargetForComm(mc.theWorld.getBlockState(hotmSeekBlock), targetFilter)
                 || !isBlockExposed(hotmSeekBlock)
-                || mc.thePlayer.getDistanceSq(hotmSeekBlock) > 400.0;
+                || mc.thePlayer.getDistanceSq(hotmSeekBlock) > 625.0;
 
         if (invalidSeek) {
-            hotmSeekBlock = findNearestExposedVein(targetFilter, 18);
+            clearAStarPath();
+            hotmSeekBlock = findNearestExposedVein(targetFilter, 22);
             if (hotmSeekBlock == null && "TITANIUM".equals(targetFilter)) {
-                hotmSeekBlock = findNearestExposedVein("MITHRIL", 18);
+                hotmSeekBlock = findNearestExposedVein("MITHRIL", 22);
             }
         }
 
         if (hotmSeekBlock == null) {
+            clearAStarPath();
             releaseMovementKeys();
             hotmStuckTicks = 0;
-            if (!powderLike && !activeCommZone.isEmpty() && getFinalDestinationForZone(activeCommZone) != null) {
-                activeRouteNodeIndex = 0;
+            if (!powderLike && !activeCommZone.isEmpty() && !isInTargetZone(activeCommZone) && getFinalDestinationForZone(activeCommZone) != null) {
                 lastHotmX = mc.thePlayer.posX;
                 lastHotmZ = mc.thePlayer.posZ;
                 hotmState = HotmState.NAVIGATE_ZONE;
@@ -1983,32 +2298,27 @@ public class FakepixelSuite {
             return;
         }
 
-        smoothLookAt(hotmSeekBlock.getX() + 0.5, hotmSeekBlock.getY() + 0.5, hotmSeekBlock.getZ() + 0.5);
-        if (!isSafeAhead()) {
+        BlockPos standSpot = findStandableNear(hotmSeekBlock, 3);
+        BlockPos goalPos = standSpot != null ? standSpot : hotmSeekBlock;
+        int navStatus = followAStarPath(goalPos, 3.2, false);
+        if (navStatus == -1) {
             releaseMovementKeys();
             blacklistBlock(hotmSeekBlock, 20000L);
             hotmSeekBlock = null;
+            clearAStarPath();
             hotmStuckTicks = 0;
             hotmTickCooldown = 8;
-            return;
-        }
-        KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), true);
-        KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), mc.thePlayer.isCollidedHorizontally);
-
-        double moved = Math.hypot(mc.thePlayer.posX - lastHotmX, mc.thePlayer.posZ - lastHotmZ);
-        lastHotmX = mc.thePlayer.posX;
-        lastHotmZ = mc.thePlayer.posZ;
-        if (moved < 0.03) {
-            hotmStuckTicks++;
-            if (hotmStuckTicks > 45) {
-                releaseMovementKeys();
-                blacklistBlock(hotmSeekBlock, 20000L);
+        } else if (navStatus == 1) {
+            releaseMovementKeys();
+            clearAStarPath();
+            if (hasLineOfSight(hotmSeekBlock) && eyeDistanceSqToBlock(hotmSeekBlock) <= 20.25) {
+                hotmTargetBlock = hotmSeekBlock;
                 hotmSeekBlock = null;
-                hotmStuckTicks = 0;
-                hotmTickCooldown = 8;
+                hotmState = powderLike ? HotmState.POWDER_GRIND : HotmState.EXECUTE_MINING;
+            } else {
+                blacklistBlock(hotmSeekBlock, 15000L);
+                hotmSeekBlock = null;
             }
-        } else {
-            hotmStuckTicks = 0;
         }
     }
 
@@ -2020,9 +2330,12 @@ public class FakepixelSuite {
         equipBestMiningTool();
         tryTriggerPickaxeAbility();
 
-        // Prioritize Titanium when spawned within reach during Titanium or Mithril commissions
-        boolean wantTitanium = "TITANIUM".equals(activeCommType)
-                || ("MITHRIL".equals(activeCommType) && config.hotmPrioritizeTitanium);
+        // Prioritize Titanium when spawned within reach (skip scan if already locked onto Titanium)
+        boolean alreadyMiningTi = hotmTargetBlock != null
+                && mc.theWorld.isBlockLoaded(hotmTargetBlock)
+                && isTargetMiningBlock(mc.theWorld.getBlockState(hotmTargetBlock), "TITANIUM");
+        boolean wantTitanium = !alreadyMiningTi && ("TITANIUM".equals(activeCommType)
+                || ("MITHRIL".equals(activeCommType) && config.hotmPrioritizeTitanium));
         if (wantTitanium) {
             BlockPos ti = findBestMiningBlock("TITANIUM", 5);
             if (ti != null && !ti.equals(hotmTargetBlock)) {
@@ -2059,6 +2372,7 @@ public class FakepixelSuite {
 
         if (hotmTargetBlock != null) {
             hotmMiningTicks++;
+            hotmMiningEmptyScans = 0;
             boolean aimed = smoothLookAt(hotmTargetBlock.getX() + 0.5, hotmTargetBlock.getY() + 0.5, hotmTargetBlock.getZ() + 0.5);
             boolean lookingAtTarget = mc.objectMouseOver != null
                     && mc.objectMouseOver.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK
@@ -2066,17 +2380,31 @@ public class FakepixelSuite {
             KeyBinding.setKeyBindState(mc.gameSettings.keyBindAttack.getKeyCode(), aimed || lookingAtTarget);
         } else {
             KeyBinding.setKeyBindState(mc.gameSettings.keyBindAttack.getKeyCode(), false);
-            BlockPos nextVein = findNearestExposedVein(activeCommType, 18);
+            int searchRad = hotmMiningEmptyScans >= 1 ? 26 : 18;
+            BlockPos nextVein = findNearestExposedVein(activeCommType, searchRad);
             if (nextVein == null && "TITANIUM".equals(activeCommType)) {
-                nextVein = findNearestExposedVein("MITHRIL", 18);
+                nextVein = findNearestExposedVein("MITHRIL", searchRad);
             }
             if (nextVein != null) {
+                hotmMiningEmptyScans = 0;
                 hotmSeekBlock = nextVein;
                 hotmStuckTicks = 0;
                 lastHotmX = mc.thePlayer.posX;
                 lastHotmZ = mc.thePlayer.posZ;
                 hotmState = HotmState.SEEK_VEIN;
             } else {
+                hotmMiningEmptyScans++;
+                if (hotmMiningEmptyScans >= 3) {
+                    hotmMiningEmptyScans = 0;
+                    Waypoint wp = getFinalDestinationForZone(activeCommZone);
+                    if (wp != null && mc.thePlayer.getDistance(wp.x + 0.5, wp.y, wp.z + 0.5) > 12.0) {
+                        clearMacroChain();
+                        clearAStarPath();
+                        hotmState = HotmState.NAVIGATE_ZONE;
+                    } else {
+                        mc.thePlayer.rotationYaw = wrapAngle(mc.thePlayer.rotationYaw + 90.0F);
+                    }
+                }
                 hotmTickCooldown = 10;
             }
         }
@@ -2088,30 +2416,41 @@ public class FakepixelSuite {
             return;
         }
         equipBestWeapon();
-        hotmTargetMob = findNearestTargetMob(activeCommType, 20.0);
+        hotmTargetMob = findNearestTargetMob(activeCommType, 24.0);
         if (hotmTargetMob != null && hotmTargetMob.isEntityAlive()) {
             hotmCombatIdleTicks = 0;
-            smoothLookAt(hotmTargetMob.posX, hotmTargetMob.posY + hotmTargetMob.getEyeHeight() * 0.6, hotmTargetMob.posZ);
             double dist = mc.thePlayer.getDistanceToEntity(hotmTargetMob);
             if (dist <= 3.8) {
+                clearAStarPath();
                 KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), false);
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindBack.getKeyCode(), false);
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), false);
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), false);
                 KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), false);
+                smoothLookAt(hotmTargetMob.posX, hotmTargetMob.posY + hotmTargetMob.getEyeHeight() * 0.6, hotmTargetMob.posZ);
                 mc.thePlayer.swingItem();
                 mc.playerController.attackEntity(mc.thePlayer, hotmTargetMob);
                 hotmTickCooldown = 4;
             } else {
-                boolean shouldWalk = isSafeAhead();
-                KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), shouldWalk);
-                KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), shouldWalk && mc.thePlayer.isCollidedHorizontally);
+                BlockPos mobPos = new BlockPos(
+                        (int) Math.floor(hotmTargetMob.posX),
+                        (int) Math.floor(hotmTargetMob.posY),
+                        (int) Math.floor(hotmTargetMob.posZ)
+                );
+                int status = followAStarPath(mobPos, 3.0, true);
+                if (status == -1) {
+                    clearAStarPath();
+                    releaseMovementKeys();
+                }
             }
         } else {
+            clearAStarPath();
             releaseMovementKeys();
             hotmCombatIdleTicks++;
             if (hotmCombatIdleTicks > 80) {
                 hotmCombatIdleTicks = 0;
                 Waypoint wp = getFinalDestinationForZone(activeCommZone);
-                if (wp != null && mc.thePlayer.getDistance(wp.x + 0.5, wp.y, wp.z + 0.5) > 8.0) {
-                    activeRouteNodeIndex = 0;
+                if (wp != null && !isInTargetZone(activeCommZone)) {
                     lastHotmX = mc.thePlayer.posX;
                     lastHotmZ = mc.thePlayer.posZ;
                     hotmState = HotmState.NAVIGATE_ZONE;
@@ -2131,7 +2470,6 @@ public class FakepixelSuite {
         if (chest != null) {
             hotmTargetChest = chest;
             hotmChestTicks = 0;
-            hotmChestStuckTicks = 0;
             lastHotmX = mc.thePlayer.posX;
             lastHotmZ = mc.thePlayer.posZ;
             releaseMovementKeys();
@@ -2185,10 +2523,10 @@ public class FakepixelSuite {
     private void handleLootChestState() {
         if (mc.currentScreen != null) {
             releaseMovementKeys();
+            clearAStarPath();
             mc.thePlayer.closeScreen();
             if (hotmTargetChest != null) addLootedChest(hotmTargetChest);
             hotmTargetChest = null;
-            hotmChestStuckTicks = 0;
             hotmState = HotmState.POWDER_GRIND;
             hotmTickCooldown = 6;
             return;
@@ -2198,17 +2536,17 @@ public class FakepixelSuite {
                 || !(mc.theWorld.getTileEntity(hotmTargetChest) instanceof TileEntityChest)) {
             if (hotmTargetChest != null) addLootedChest(hotmTargetChest);
             hotmTargetChest = null;
-            hotmChestStuckTicks = 0;
+            clearAStarPath();
             releaseMovementKeys();
             hotmState = HotmState.POWDER_GRIND;
             return;
         }
 
         hotmChestTicks++;
-        if (hotmChestTicks > 100) {
+        if (hotmChestTicks > 110) {
             addLootedChest(hotmTargetChest);
             hotmTargetChest = null;
-            hotmChestStuckTicks = 0;
+            clearAStarPath();
             releaseMovementKeys();
             hotmState = HotmState.POWDER_GRIND;
             return;
@@ -2216,31 +2554,20 @@ public class FakepixelSuite {
 
         double eyeDistSq = eyeDistanceSqToBlock(hotmTargetChest);
         if (eyeDistSq > 14.44) {
-            smoothLookAt(hotmTargetChest.getX() + 0.5, hotmTargetChest.getY() + 0.5, hotmTargetChest.getZ() + 0.5);
-            boolean safe = isSafeAhead();
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), safe);
-            KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), safe && mc.thePlayer.isCollidedHorizontally);
-
-            double moved = Math.hypot(mc.thePlayer.posX - lastHotmX, mc.thePlayer.posZ - lastHotmZ);
-            lastHotmX = mc.thePlayer.posX;
-            lastHotmZ = mc.thePlayer.posZ;
-            if (!safe || moved < 0.03) {
-                hotmChestStuckTicks++;
-                if (hotmChestStuckTicks > 35) {
-                    addLootedChest(hotmTargetChest);
-                    hotmTargetChest = null;
-                    hotmChestStuckTicks = 0;
-                    releaseMovementKeys();
-                    hotmState = HotmState.POWDER_GRIND;
-                }
-            } else {
-                hotmChestStuckTicks = 0;
+            BlockPos standSpot = findStandableNear(hotmTargetChest, 2);
+            int status = followAStarPath(standSpot != null ? standSpot : hotmTargetChest, 2.8, false);
+            if (status == -1) {
+                addLootedChest(hotmTargetChest);
+                hotmTargetChest = null;
+                clearAStarPath();
+                releaseMovementKeys();
+                hotmState = HotmState.POWDER_GRIND;
             }
             return;
         }
 
+        clearAStarPath();
         releaseMovementKeys();
-        hotmChestStuckTicks = 0;
         double sweepX = Math.sin(hotmChestTicks * 0.35) * 0.25;
         double sweepY = Math.cos(hotmChestTicks * 0.25) * 0.18;
         smoothLookAt(hotmTargetChest.getX() + 0.5 + sweepX, hotmTargetChest.getY() + 0.5 + sweepY, hotmTargetChest.getZ() + 0.5);
@@ -2303,6 +2630,7 @@ public class FakepixelSuite {
 
     private void handleNavigateEmissaryState() {
         if (mc.currentScreen instanceof GuiChest) {
+            clearAStarPath();
             releaseMovementKeys();
             GuiChest gui = (GuiChest) mc.currentScreen;
             if (!hasLoadedItems(gui)) {
@@ -2314,37 +2642,33 @@ public class FakepixelSuite {
             return;
         }
         if (mc.currentScreen != null) {
+            clearAStarPath();
             releaseMovementKeys();
             mc.thePlayer.closeScreen();
             hotmTickCooldown = 6;
             return;
         }
 
-        Entity emissary = findNearestEmissaryNpc(28.0);
+        Entity emissary = findNearestEmissaryNpc(32.0);
         if (emissary != null) {
             double dist = mc.thePlayer.getDistanceToEntity(emissary);
-            smoothLookAt(emissary.posX, emissary.posY + 1.4, emissary.posZ);
             if (dist > 3.5) {
-                boolean safe = isSafeAhead();
-                KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), safe);
-                KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), safe && mc.thePlayer.isCollidedHorizontally);
-
-                double moved = Math.hypot(mc.thePlayer.posX - lastHotmX, mc.thePlayer.posZ - lastHotmZ);
-                lastHotmX = mc.thePlayer.posX;
-                lastHotmZ = mc.thePlayer.posZ;
-                if (moved < 0.03) {
-                    hotmStuckTicks++;
-                    if (hotmStuckTicks > 80) {
-                        releaseMovementKeys();
-                        hotmStuckTicks = 0;
-                        emergencyStopAll("AutoHOTM paused (stuck walking to Emissary NPC).");
-                    }
-                } else {
-                    hotmStuckTicks = 0;
+                BlockPos npcPos = new BlockPos(
+                        (int) Math.floor(emissary.posX),
+                        (int) Math.floor(emissary.posY),
+                        (int) Math.floor(emissary.posZ)
+                );
+                int status = followAStarPath(npcPos, 3.0, true);
+                if (status == -1) {
+                    clearAStarPath();
+                    releaseMovementKeys();
+                    emergencyStopAll("AutoHOTM paused (could not find path to Emissary NPC).");
                 }
                 return;
             }
+            clearAStarPath();
             releaseMovementKeys();
+            smoothLookAt(emissary.posX, emissary.posY + 1.4, emissary.posZ);
             hotmStuckTicks = 0;
             mc.playerController.interactWithEntitySendPacket(mc.thePlayer, emissary);
             hotmTickCooldown = 25;
@@ -2354,20 +2678,17 @@ public class FakepixelSuite {
         if (config.hotmEmissaryWaypoint != null) {
             Waypoint ew = config.hotmEmissaryWaypoint;
             double dist = mc.thePlayer.getDistance(ew.x + 0.5, ew.y, ew.z + 0.5);
-            if (dist > 5.0) {
-                smoothLookAt(ew.x + 0.5, ew.y + 1.2, ew.z + 0.5);
-                boolean safe = isSafeAhead();
-                KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), safe);
-                KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), safe && mc.thePlayer.isCollidedHorizontally);
-                hotmStuckTicks++;
-                if (hotmStuckTicks < 100) return;
-                hotmStuckTicks = 0;
+            if (dist > 4.5) {
+                int status = followAStarPath(new BlockPos(ew.x, ew.y, ew.z), 4.0, false);
+                if (status == 0) return;
+                clearAStarPath();
                 releaseMovementKeys();
             }
         }
 
         if (config.hotmAutoWarp && System.currentTimeMillis() - lastWarpMs > 18000L) {
             lastWarpMs = System.currentTimeMillis();
+            clearAStarPath();
             releaseMovementKeys();
             sendMsg(EnumChatFormatting.YELLOW + "[AutoHOTM] No Royal Pigeon - warping to /warp forge to find Emissary.");
             mc.thePlayer.sendChatMessage("/warp forge");
@@ -2394,46 +2715,791 @@ public class FakepixelSuite {
         return "GOBLIN".equals(type) || "GOLDEN_GOBLIN".equals(type) || "ICE_WALKER".equals(type)
                 || "AUTOMATON".equals(type) || "SLUDGE".equals(type) || "YOG".equals(type)
                 || "TREASURE_HOARDER".equals(type) || "STAR_SENTRY".equals(type)
-                || "TREASURITE".equals(type) || "THYST".equals(type) || "CORLEONE".equals(type);
+                || "TREASURITE".equals(type) || "THYST".equals(type) || "CORLEONE".equals(type)
+                || "GLACITE_MITE".equals(type);
     }
 
-    private boolean isCrystalHollowsZone(String zone) {
+    private static boolean isCrystalHollowsZone(String zone) {
         if (zone == null || zone.isEmpty()) return false;
         return "Crystal Nucleus".equals(zone) || "Jungle".equals(zone) || "Mithril Deposits".equals(zone)
                 || "Precursor Remnants".equals(zone) || "Goblin Holdout".equals(zone) || "Magma Fields".equals(zone);
     }
 
-    private boolean isSafeAhead() {
-        double yawRad = Math.toRadians(mc.thePlayer.rotationYaw);
-        double lookX = -Math.sin(yawRad);
-        double lookZ = Math.cos(yawRad);
-        int aheadX = (int) Math.floor(mc.thePlayer.posX + lookX * 1.15);
-        int aheadZ = (int) Math.floor(mc.thePlayer.posZ + lookZ * 1.15);
-        int feetY = (int) Math.floor(mc.thePlayer.posY);
+    // =========================================================================
+    // MACRO ROAD GRAPH + 3D STAIR/SLAB-AWARE A* + ANTI-STUCK ENGINE (v6.7.0)
+    // =========================================================================
+    private static void clearMacroChain() {
+        activeMacroChain.clear();
+        activeMacroIndex = 0;
+        activeMacroTargetZone = "";
+    }
 
-        BlockPos baseCheck = new BlockPos(aheadX, feetY, aheadZ);
-        if (!mc.theWorld.isBlockLoaded(baseCheck)) return false;
+    private static void clearAStarPath() {
+        activeAStarPath.clear();
+        activeAStarIndex = 0;
+        activeAStarGoal = null;
+        activeAStarAgeTicks = 0;
+        navNoProgressTicks = 0;
+        navProgressTickCounter = 0;
+    }
 
-        for (int dy = -2; dy <= 1; dy++) {
-            BlockPos p = new BlockPos(aheadX, feetY + dy, aheadZ);
-            if (!mc.theWorld.isBlockLoaded(p)) continue;
-            Block b = mc.theWorld.getBlockState(p).getBlock();
-            if (b == Blocks.lava || b == Blocks.flowing_lava) return false;
+    private static void buildNavigationChainForZone(String zoneName) {
+        clearMacroChain();
+        activeMacroTargetZone = zoneName == null ? "" : zoneName;
+        if (zoneName == null || zoneName.isEmpty()) return;
+
+        // 1. Respect user-recorded chained route if present
+        List<Waypoint> customRoute = config.zoneRoutes.get(zoneName);
+        if (customRoute != null && !customRoute.isEmpty()) {
+            activeMacroChain.addAll(customRoute);
+            return;
         }
 
-        boolean hasGround = false;
-        for (int dy = -1; dy >= -4; dy--) {
-            BlockPos check = new BlockPos(aheadX, feetY + dy, aheadZ);
-            if (!mc.theWorld.isBlockLoaded(check)) continue;
-            if (!mc.theWorld.isAirBlock(check)) {
-                Block b = mc.theWorld.getBlockState(check).getBlock();
-                if (b != Blocks.lava && b != Blocks.flowing_lava) {
-                    hasGround = true;
-                    break;
+        // 2. Use built-in Dwarven Mines Macro Road Graph (Dijkstra) when destination matches a known zone
+        if (!isCrystalHollowsZone(zoneName)) {
+            List<Waypoint> graphPath = computeDwarvenMacroPathToZone(zoneName);
+            if (!graphPath.isEmpty()) {
+                activeMacroChain.addAll(graphPath);
+                return;
+            }
+        }
+
+        // 3. Fallback to direct zone waypoint
+        Waypoint wp = config.zoneWaypoints.get(zoneName);
+        if (wp != null) {
+            activeMacroChain.add(wp);
+        }
+    }
+
+    private static List<Waypoint> computeDwarvenMacroPathToZone(String targetZone) {
+        BlockPos p = mc.thePlayer.getPosition();
+        String startId = findNearestMacroNodeId(p.getX(), p.getY(), p.getZ(), 140.0);
+        if (startId == null) return Collections.emptyList();
+
+        List<String> goalIds = new ArrayList<String>();
+        String tl = targetZone.toLowerCase(Locale.ROOT);
+        for (MacroNode node : DWARVEN_GRAPH.values()) {
+            if (node.zoneName.toLowerCase(Locale.ROOT).equals(tl)) {
+                goalIds.add(node.id);
+            }
+        }
+        if (goalIds.isEmpty()) return Collections.emptyList();
+
+        return runMacroDijkstra(startId, goalIds);
+    }
+
+    private static List<Waypoint> computeDwarvenMacroPathToPos(BlockPos goalPos) {
+        if (goalPos == null) return Collections.emptyList();
+        BlockPos p = mc.thePlayer.getPosition();
+        double directDist = p.distanceSq(goalPos);
+        if (directDist <= 900.0) return Collections.emptyList();
+
+        String startId = findNearestMacroNodeId(p.getX(), p.getY(), p.getZ(), 120.0);
+        String endId = findNearestMacroNodeId(goalPos.getX(), goalPos.getY(), goalPos.getZ(), 120.0);
+        if (startId == null || endId == null || startId.equals(endId)) return Collections.emptyList();
+
+        List<Waypoint> chain = runMacroDijkstra(startId, Collections.singletonList(endId));
+        if (!chain.isEmpty()) {
+            chain.add(new Waypoint("Goal", goalPos.getX(), goalPos.getY(), goalPos.getZ()));
+        }
+        return chain;
+    }
+
+    private static String findNearestMacroNodeId(int x, int y, int z, double maxDist) {
+        String best = null;
+        double bestScore = maxDist * maxDist;
+        for (MacroNode n : DWARVEN_GRAPH.values()) {
+            double dx = n.x - x;
+            double dy = (n.y - y) * 2.2;
+            double dz = n.z - z;
+            double dSq = dx * dx + dy * dy + dz * dz;
+            if (dSq < bestScore) {
+                bestScore = dSq;
+                best = n.id;
+            }
+        }
+        return best;
+    }
+
+    private static List<Waypoint> runMacroDijkstra(String startId, List<String> goalIds) {
+        List<Waypoint> out = new ArrayList<Waypoint>();
+        Set<String> goals = new HashSet<String>(goalIds);
+        Map<String, Double> dist = new HashMap<String, Double>();
+        Map<String, String> prev = new HashMap<String, String>();
+        Set<String> visited = new HashSet<String>();
+
+        dist.put(startId, Double.valueOf(0.0));
+        String reached = null;
+
+        while (visited.size() < DWARVEN_GRAPH.size()) {
+            String bestId = null;
+            double bestD = Double.MAX_VALUE;
+            for (Map.Entry<String, Double> e : dist.entrySet()) {
+                if (!visited.contains(e.getKey()) && e.getValue().doubleValue() < bestD) {
+                    bestD = e.getValue().doubleValue();
+                    bestId = e.getKey();
+                }
+            }
+            if (bestId == null) break;
+            if (goals.contains(bestId)) {
+                reached = bestId;
+                break;
+            }
+            visited.add(bestId);
+            MacroNode cur = DWARVEN_GRAPH.get(bestId);
+            if (cur == null) continue;
+            for (String nbId : cur.neighbors) {
+                MacroNode nb = DWARVEN_GRAPH.get(nbId);
+                if (nb == null || visited.contains(nbId)) continue;
+                double w = Math.sqrt(Math.pow(cur.x - nb.x, 2) + Math.pow((cur.y - nb.y) * 1.4, 2) + Math.pow(cur.z - nb.z, 2));
+                double nd = bestD + w;
+                Double old = dist.get(nbId);
+                if (old == null || nd < old.doubleValue()) {
+                    dist.put(nbId, Double.valueOf(nd));
+                    prev.put(nbId, bestId);
                 }
             }
         }
-        return hasGround;
+
+        if (reached == null) return out;
+        List<String> ids = new ArrayList<String>();
+        String cur = reached;
+        while (cur != null) {
+            ids.add(cur);
+            cur = prev.get(cur);
+        }
+        Collections.reverse(ids);
+        int startIdx = 0;
+        if (ids.size() > 1) {
+            MacroNode first = DWARVEN_GRAPH.get(ids.get(0));
+            if (first != null && mc.thePlayer.getDistance(first.x + 0.5, first.y, first.z + 0.5) < 10.0) {
+                startIdx = 1;
+            }
+        }
+        for (int i = startIdx; i < ids.size(); i++) {
+            MacroNode mn = DWARVEN_GRAPH.get(ids.get(i));
+            if (mn != null) out.add(new Waypoint(mn.zoneName, mn.x, mn.y, mn.z));
+        }
+        return out;
+    }
+
+    private void blacklistNavNode(BlockPos pos, long durationMs) {
+        if (pos == null) return;
+        if (blacklistedNavNodes.size() > 160) purgeExpiredNavNodes();
+        if (blacklistedNavNodes.size() > 160) blacklistedNavNodes.clear();
+        blacklistedNavNodes.put(pos, Long.valueOf(System.currentTimeMillis() + durationMs));
+    }
+
+    private boolean isNavNodeBlacklisted(BlockPos pos) {
+        if (pos == null) return false;
+        Long until = blacklistedNavNodes.get(pos);
+        if (until == null) return false;
+        if (System.currentTimeMillis() > until.longValue()) {
+            blacklistedNavNodes.remove(pos);
+            return false;
+        }
+        return true;
+    }
+
+    private void purgeExpiredNavNodes() {
+        long now = System.currentTimeMillis();
+        Iterator<Map.Entry<BlockPos, Long>> it = blacklistedNavNodes.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<BlockPos, Long> e = it.next();
+            if (e.getValue() == null || now > e.getValue().longValue()) {
+                it.remove();
+            }
+        }
+    }
+
+    private String getCurrentScoreboardZone() {
+        if (mc.theWorld == null) return "";
+        Scoreboard sb = mc.theWorld.getScoreboard();
+        if (sb == null) return "";
+        ScoreObjective obj = sb.getObjectiveInDisplaySlot(1);
+        if (obj == null) return "";
+
+        String[] knownZones = new String[] {
+                "Rampart's Quarry", "Royal Mines", "Cliffside Veins", "Lava Springs",
+                "Upper Mines", "Far Reserve", "Goblin Burrows", "Great Ice Wall",
+                "The Lift", "Dwarven Village", "The Forge", "Palace Bridge",
+                "Royal Palace", "Divan's Gateway", "The Mist", "Gates to the Mines",
+                "Dwarven Base Camp", "Glacite Tunnels",
+                "Crystal Nucleus", "Jungle", "Mithril Deposits",
+                "Precursor Remnants", "Goblin Holdout", "Magma Fields"
+        };
+
+        Collection<Score> scores = new ArrayList<Score>(sb.getSortedScores(obj));
+        for (Score score : scores) {
+            if (score == null) continue;
+            ScorePlayerTeam team = sb.getPlayersTeam(score.getPlayerName());
+            String clean = strip(ScorePlayerTeam.formatPlayerName(team, score.getPlayerName())).trim();
+            String lower = clean.toLowerCase(Locale.ROOT);
+            for (String z : knownZones) {
+                if (lower.contains(z.toLowerCase(Locale.ROOT))) {
+                    return z;
+                }
+            }
+            if (clean.contains("\u23E3")) {
+                int idx = clean.indexOf('\u23E3');
+                String after = clean.substring(idx + 1).trim();
+                if (!after.isEmpty()) return after;
+            }
+        }
+        return "";
+    }
+
+    private boolean isInTargetZone(String targetZone) {
+        if (targetZone == null || targetZone.isEmpty()) return false;
+        String cur = getCurrentScoreboardZone();
+        if (cur.isEmpty()) return false;
+        String cl = cur.toLowerCase(Locale.ROOT);
+        String tl = targetZone.toLowerCase(Locale.ROOT);
+        return cl.equals(tl) || cl.contains(tl) || tl.contains(cl);
+    }
+
+    private boolean isHazardBlock(Block b) {
+        return b == Blocks.lava || b == Blocks.flowing_lava || b == Blocks.fire
+                || b == Blocks.cactus || b == Blocks.web;
+    }
+
+    private boolean isWalkableHalfStep(BlockPos pos) {
+        if (pos == null || mc.theWorld == null || !mc.theWorld.isBlockLoaded(pos)) return false;
+        return isWalkableHalfStep(mc.theWorld.getBlockState(pos));
+    }
+
+    private boolean isWalkableHalfStep(IBlockState st) {
+        if (st == null) return false;
+        Block b = st.getBlock();
+        if (b instanceof BlockStairs) {
+            try {
+                return st.getValue(BlockStairs.HALF) == BlockStairs.EnumHalf.BOTTOM;
+            } catch (Exception ignored) {
+                return true;
+            }
+        }
+        if (b instanceof BlockSlab) {
+            BlockSlab slab = (BlockSlab) b;
+            if (slab.isDouble()) return false;
+            try {
+                return st.getValue(BlockSlab.HALF) == BlockSlab.EnumBlockHalf.BOTTOM;
+            } catch (Exception ignored) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isSpacePassable(BlockPos pos) {
+        if (pos == null || !mc.theWorld.isBlockLoaded(pos)) return false;
+        IBlockState st = mc.theWorld.getBlockState(pos);
+        Block b = st.getBlock();
+        if (isHazardBlock(b)) return false;
+        if (b instanceof BlockFence || b instanceof BlockWall || b instanceof BlockPane) return false;
+        if (b instanceof BlockRailBase || b instanceof BlockCarpet) return true;
+        if (b instanceof BlockSnow) {
+            try {
+                Integer layers = (Integer) st.getValue(BlockSnow.LAYERS);
+                return layers != null && layers.intValue() <= 3;
+            } catch (Exception ignored) {
+                return true;
+            }
+        }
+        if (b instanceof BlockFenceGate) {
+            try {
+                return Boolean.TRUE.equals(st.getValue(BlockFenceGate.OPEN));
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        if (b instanceof BlockDoor) {
+            try {
+                return Boolean.TRUE.equals(st.getValue(BlockDoor.OPEN));
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        if (b instanceof BlockTrapDoor) {
+            try {
+                return Boolean.TRUE.equals(st.getValue(BlockTrapDoor.OPEN));
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        if (b instanceof BlockStairs || b instanceof BlockSlab) return false;
+        Material m = b.getMaterial();
+        if (m == Material.water || m == Material.lava || m == Material.fire) return false;
+        return m == Material.air || m == Material.plants || m == Material.vine
+                || m == Material.circuits || m == Material.carpet || m == Material.snow
+                || !m.blocksMovement();
+    }
+
+    private boolean isStandableGround(BlockPos pos) {
+        if (pos == null || !mc.theWorld.isBlockLoaded(pos)) return false;
+        IBlockState st = mc.theWorld.getBlockState(pos);
+        Block b = st.getBlock();
+        if (isHazardBlock(b)) return false;
+        if (b instanceof BlockFence || b instanceof BlockWall || b instanceof BlockFenceGate) return false;
+        if (b instanceof BlockStairs || b instanceof BlockSlab) return true;
+        if (b instanceof BlockRailBase || b instanceof BlockCarpet || b instanceof BlockSnow) return false;
+        Material m = b.getMaterial();
+        return m != Material.air && m != Material.water && m != Material.lava && m.blocksMovement();
+    }
+
+    // Supports BOTH normal full-block ground AND bottom stairs/slabs (player stands at y+0.5 with up & up(2) clear)!
+    private boolean isWalkableNode(BlockPos pos) {
+        if (pos == null || isNavNodeBlacklisted(pos) || !mc.theWorld.isBlockLoaded(pos)) return false;
+        if (isWalkableHalfStep(pos)) {
+            return isSpacePassable(pos.up()) && isSpacePassable(pos.up(2));
+        }
+        return isStandableGround(pos.down()) && isSpacePassable(pos) && isSpacePassable(pos.up());
+    }
+
+    private double getNodeSurfaceY(BlockPos pos) {
+        if (pos == null) return 0.0;
+        if (isWalkableHalfStep(pos)) {
+            return pos.getY() + 0.5;
+        }
+        return pos.getY();
+    }
+
+    private double getNodeHazardAndWallPenalty(BlockPos pos) {
+        double pen = 0.0;
+        int[][] card = new int[][] { {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+        for (int[] d : card) {
+            BlockPos side = pos.add(d[0], 0, d[1]);
+            if (!mc.theWorld.isBlockLoaded(side)) continue;
+            Block b0 = mc.theWorld.getBlockState(side).getBlock();
+            Block b1 = mc.theWorld.getBlockState(side.up()).getBlock();
+            Block bDown = mc.theWorld.getBlockState(side.down()).getBlock();
+            if (isHazardBlock(b0) || isHazardBlock(b1) || isHazardBlock(bDown)) {
+                pen += 18.0;
+            } else if (!isSpacePassable(side) && !isWalkableHalfStep(side)) {
+                pen += 0.6;
+            } else if (!isSpacePassable(side.up())) {
+                pen += 0.45;
+            }
+        }
+        return pen;
+    }
+
+    private BlockPos findStandableNear(BlockPos target, int radius) {
+        if (target == null) return null;
+        if (isWalkableNode(target)) return target;
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dy = -2; dy <= 2; dy++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    BlockPos p = target.add(dx, dy, dz);
+                    if (isWalkableNode(p)) {
+                        double d = p.distanceSq(target);
+                        if (d < bestDist) {
+                            bestDist = d;
+                            best = p;
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    private BlockPos resolvePlayerStartNode() {
+        int px = (int) Math.floor(mc.thePlayer.posX);
+        int py = (int) Math.floor(mc.thePlayer.posY + 0.05);
+        int pz = (int) Math.floor(mc.thePlayer.posZ);
+        BlockPos exact = new BlockPos(px, py, pz);
+        if (isWalkableNode(exact)) return exact;
+        if (isWalkableNode(exact.down())) return exact.down();
+        if (isWalkableNode(exact.up())) return exact.up();
+        BlockPos near = findStandableNear(exact, 2);
+        return near != null ? near : exact;
+    }
+
+    private double heuristic(BlockPos a, BlockPos b) {
+        double dx = a.getX() - b.getX();
+        double dy = a.getY() - b.getY();
+        double dz = a.getZ() - b.getZ();
+        return Math.sqrt(dx * dx + dy * dy * 2.0 + dz * dz);
+    }
+
+    private List<BlockPos> computeAStarPath(BlockPos start, BlockPos goal, double goalTolerance, int maxExpansions) {
+        List<BlockPos> result = new ArrayList<BlockPos>();
+        if (start == null || goal == null) return result;
+
+        PriorityQueue<PathNode> open = new PriorityQueue<PathNode>();
+        Map<BlockPos, Double> bestG = new HashMap<BlockPos, Double>();
+        Set<BlockPos> closed = new HashSet<BlockPos>();
+
+        double startH = heuristic(start, goal);
+        PathNode startNode = new PathNode(start, null, 0.0, startH);
+        open.add(startNode);
+        bestG.put(start, Double.valueOf(0.0));
+
+        PathNode bestReachNode = startNode;
+        double bestReachH = startH;
+        PathNode bestFarNode = startNode;
+        double bestFarScore = Double.MAX_VALUE;
+        double tolSq = goalTolerance * goalTolerance;
+
+        int[][] dirs = new int[][] {
+                {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                {1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+        };
+
+        int expanded = 0;
+        while (!open.isEmpty() && expanded < maxExpansions) {
+            PathNode cur = open.poll();
+            if (closed.contains(cur.pos)) continue;
+            closed.add(cur.pos);
+            expanded++;
+
+            if (cur.pos.distanceSq(goal) <= tolSq) {
+                bestReachNode = cur;
+                break;
+            }
+
+            if (cur.h < bestReachH && !cur.pos.equals(start)) {
+                bestReachH = cur.h;
+                bestReachNode = cur;
+            }
+            if (cur.pos.distanceSq(start) >= 25.0 && cur.h < bestFarScore) {
+                bestFarScore = cur.h;
+                bestFarNode = cur;
+            }
+
+            int cx = cur.pos.getX();
+            int cy = cur.pos.getY();
+            int cz = cur.pos.getZ();
+            boolean curIsHalf = isWalkableHalfStep(cur.pos);
+
+            for (int i = 0; i < dirs.length; i++) {
+                int dx = dirs[i][0];
+                int dz = dirs[i][1];
+                boolean diag = (dx != 0 && dz != 0);
+                double baseCost = diag ? 1.414 : 1.0;
+
+                if (diag) {
+                    BlockPos sideA = new BlockPos(cx + dx, cy, cz);
+                    BlockPos sideB = new BlockPos(cx, cy, cz + dz);
+                    boolean clearA = (isSpacePassable(sideA) || isWalkableHalfStep(sideA)) && isSpacePassable(sideA.up());
+                    boolean clearB = (isSpacePassable(sideB) || isWalkableHalfStep(sideB)) && isSpacePassable(sideB.up());
+                    if (!clearA || !clearB) continue;
+                }
+
+                int nx = cx + dx;
+                int nz = cz + dz;
+
+                // 1. Flat move (dy = 0, includes stepping onto bottom stair/slab at same y)
+                BlockPos flat = new BlockPos(nx, cy, nz);
+                if (!closed.contains(flat) && isWalkableNode(flat)) {
+                    double ng = cur.g + baseCost + getNodeHazardAndWallPenalty(flat);
+                    Double prev = bestG.get(flat);
+                    if (prev == null || ng < prev.doubleValue()) {
+                        bestG.put(flat, Double.valueOf(ng));
+                        open.add(new PathNode(flat, cur, ng, heuristic(flat, goal)));
+                    }
+                    continue;
+                }
+
+                // 2. Step-up move (dy = +1, cardinal only, smooth up stairs/slabs)
+                if (!diag) {
+                    BlockPos up = new BlockPos(nx, cy + 1, nz);
+                    boolean headroom = isSpacePassable(cur.pos.up(2)) && (!curIsHalf || isSpacePassable(cur.pos.up(3)));
+                    if (!closed.contains(up) && headroom && isWalkableNode(up)) {
+                        double stepPenalty = curIsHalf ? 1.15 : 1.5;
+                        double ng = cur.g + stepPenalty + getNodeHazardAndWallPenalty(up);
+                        Double prev = bestG.get(up);
+                        if (prev == null || ng < prev.doubleValue()) {
+                            bestG.put(up, Double.valueOf(ng));
+                            open.add(new PathNode(up, cur, ng, heuristic(up, goal)));
+                        }
+                        continue;
+                    }
+                }
+
+                // 3. Safe drop-down moves (dy = -1, -2, -3, including down stairs)
+                if ((isSpacePassable(flat) || isWalkableHalfStep(flat)) && isSpacePassable(flat.up())) {
+                    for (int drop = 1; drop <= 3; drop++) {
+                        BlockPos down = new BlockPos(nx, cy - drop, nz);
+                        if (isWalkableNode(down)) {
+                            if (!closed.contains(down)) {
+                                double ng = cur.g + baseCost + (0.35 * drop) + getNodeHazardAndWallPenalty(down);
+                                Double prev = bestG.get(down);
+                                if (prev == null || ng < prev.doubleValue()) {
+                                    bestG.put(down, Double.valueOf(ng));
+                                    open.add(new PathNode(down, cur, ng, heuristic(down, goal)));
+                                }
+                            }
+                            break;
+                        }
+                        if (!isSpacePassable(down)) break;
+                    }
+                }
+            }
+        }
+
+        // Open-Frontier escape selection when goal wasn't reached within budget
+        PathNode chosen = bestReachNode;
+        if (chosen.pos.distanceSq(goal) > tolSq && !open.isEmpty()) {
+            PathNode bestFrontier = null;
+            double bestFrontierScore = Double.MAX_VALUE;
+            for (PathNode fn : open) {
+                if (fn == null || fn.pos.equals(start)) continue;
+                double score = fn.h + (fn.g * 0.12);
+                if (score < bestFrontierScore) {
+                    bestFrontierScore = score;
+                    bestFrontier = fn;
+                }
+            }
+            if (bestFrontier != null) {
+                chosen = bestFrontier;
+            } else if (chosen.pos.equals(start) && !bestFarNode.pos.equals(start)) {
+                chosen = bestFarNode;
+            }
+        } else if (chosen.pos.equals(start) && !bestFarNode.pos.equals(start)) {
+            chosen = bestFarNode;
+        }
+        if (chosen == null || chosen.pos.equals(start)) {
+            return result;
+        }
+
+        PathNode cur = chosen;
+        while (cur != null && !cur.pos.equals(start)) {
+            result.add(cur.pos);
+            cur = cur.parent;
+        }
+        Collections.reverse(result);
+        return result;
+    }
+
+    private boolean hasClearFlatWalkBetween(BlockPos a, BlockPos b) {
+        if (a == null || b == null || Math.abs(a.getY() - b.getY()) > 0) return false;
+        double dx = b.getX() - a.getX();
+        double dz = b.getZ() - a.getZ();
+        int steps = (int) Math.ceil(Math.hypot(dx, dz) * 2.0);
+        if (steps <= 1 || steps > 12) return false;
+        for (int s = 1; s < steps; s++) {
+            double t = (double) s / (double) steps;
+            int sx = (int) Math.floor(a.getX() + 0.5 + dx * t);
+            int sz = (int) Math.floor(a.getZ() + 0.5 + dz * t);
+            BlockPos check = new BlockPos(sx, a.getY(), sz);
+            if (!isWalkableNode(check) || getNodeHazardAndWallPenalty(check) > 5.0) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Checks shoulder clearance on left/right of player to keep hitbox centered in doorways and staircases.
+     * Returns -1 to nudge left, +1 to nudge right, 0 for centered.
+     */
+    private int computeShoulderAvoidance(float yawDeg) {
+        double yawRad = Math.toRadians(yawDeg);
+        double fwdX = -Math.sin(yawRad);
+        double fwdZ = Math.cos(yawRad);
+        double rightX = -fwdZ;
+        double rightZ = fwdX;
+        int feetY = (int) Math.floor(mc.thePlayer.posY + 0.2);
+
+        BlockPos leftBlk = new BlockPos(
+                (int) Math.floor(mc.thePlayer.posX + fwdX * 0.45 - rightX * 0.55),
+                feetY,
+                (int) Math.floor(mc.thePlayer.posZ + fwdZ * 0.45 - rightZ * 0.55)
+        );
+        BlockPos rightBlk = new BlockPos(
+                (int) Math.floor(mc.thePlayer.posX + fwdX * 0.45 + rightX * 0.55),
+                feetY,
+                (int) Math.floor(mc.thePlayer.posZ + fwdZ * 0.45 + rightZ * 0.55)
+        );
+
+        boolean leftBlocked = mc.theWorld.isBlockLoaded(leftBlk) && !isSpacePassable(leftBlk) && !isWalkableHalfStep(leftBlk);
+        boolean rightBlocked = mc.theWorld.isBlockLoaded(rightBlk) && !isSpacePassable(rightBlk) && !isWalkableHalfStep(rightBlk);
+        if (leftBlocked && !rightBlocked) return 1;
+        if (rightBlocked && !leftBlocked) return -1;
+        return 0;
+    }
+
+    /**
+     * Follows an A* path toward goalPos with string-pulling lookahead, shoulder centering, and rolling anti-stuck recovery.
+     * Returns: 1 = reached goal, 0 = still moving, -1 = unable to make progress after retries.
+     */
+    private int followAStarPath(BlockPos goalPos, double goalTolerance, boolean movingTarget) {
+        if (goalPos == null) return -1;
+
+        double distToGoal = mc.thePlayer.getDistance(goalPos.getX() + 0.5, goalPos.getY(), goalPos.getZ() + 0.5);
+        if (distToGoal <= goalTolerance) {
+            clearAStarPath();
+            releaseMovementKeys();
+            activeAStarFailCount = 0;
+            return 1;
+        }
+
+        activeAStarAgeTicks++;
+        boolean goalShifted = activeAStarGoal == null || activeAStarGoal.distanceSq(goalPos) > (movingTarget ? 6.0 : 4.0);
+        boolean pathExpired = activeAStarPath.isEmpty() || activeAStarIndex >= activeAStarPath.size()
+                || (movingTarget && activeAStarAgeTicks > 25)
+                || (!movingTarget && activeAStarAgeTicks > 140);
+
+        if (!pathExpired && activeAStarIndex < activeAStarPath.size()) {
+            BlockPos curNode = activeAStarPath.get(activeAStarIndex);
+            if (mc.thePlayer.getDistanceSq(curNode.getX() + 0.5, curNode.getY(), curNode.getZ() + 0.5) > 22.0) {
+                pathExpired = true;
+            } else if (!isWalkableNode(curNode)) {
+                pathExpired = true;
+            }
+        }
+
+        if (goalShifted || pathExpired) {
+            BlockPos start = resolvePlayerStartNode();
+            int budget = movingTarget ? 1800 : 5000;
+            List<BlockPos> newPath = computeAStarPath(start, goalPos, Math.max(1.8, goalTolerance * 0.7), budget);
+            activeAStarPath = newPath;
+            activeAStarIndex = 0;
+            activeAStarGoal = goalPos;
+            activeAStarAgeTicks = 0;
+            navAnchorX = mc.thePlayer.posX;
+            navAnchorY = mc.thePlayer.posY;
+            navAnchorZ = mc.thePlayer.posZ;
+            navProgressTickCounter = 0;
+            if (newPath.isEmpty()) {
+                activeAStarFailCount++;
+                releaseMovementKeys();
+                if (activeAStarFailCount >= 3) {
+                    activeAStarFailCount = 0;
+                    return -1;
+                }
+                hotmTickCooldown = 6;
+                return 0;
+            } else {
+                activeAStarFailCount = 0;
+            }
+        }
+
+        while (activeAStarIndex < activeAStarPath.size()) {
+            BlockPos n = activeAStarPath.get(activeAStarIndex);
+            double hDist = Math.hypot((n.getX() + 0.5) - mc.thePlayer.posX, (n.getZ() + 0.5) - mc.thePlayer.posZ);
+            double dy = Math.abs(getNodeSurfaceY(n) - mc.thePlayer.posY);
+            if (hDist < 0.9 && dy <= 1.35) {
+                activeAStarIndex++;
+                hotmStuckTicks = 0;
+                navNoProgressTicks = 0;
+            } else {
+                break;
+            }
+        }
+
+        if (activeAStarIndex >= activeAStarPath.size()) {
+            return distToGoal <= goalTolerance ? 1 : 0;
+        }
+
+        BlockPos nextNode = activeAStarPath.get(activeAStarIndex);
+
+        // String-pulling lookahead: skip straight to up to 3 nodes ahead on clear flat paths
+        BlockPos lookNode = nextNode;
+        BlockPos playerBlk = resolvePlayerStartNode();
+        int maxLook = Math.min(activeAStarPath.size() - 1, activeAStarIndex + 3);
+        for (int k = maxLook; k > activeAStarIndex; k--) {
+            BlockPos cand = activeAStarPath.get(k);
+            if (hasClearFlatWalkBetween(playerBlk, cand)) {
+                lookNode = cand;
+                break;
+            }
+        }
+
+        double dx = (lookNode.getX() + 0.5) - mc.thePlayer.posX;
+        double dz = (lookNode.getZ() + 0.5) - mc.thePlayer.posZ;
+        float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float yawDiff = wrapAngle(targetYaw - mc.thePlayer.rotationYaw);
+        mc.thePlayer.rotationYaw += yawDiff * 0.55F;
+        double targetSurfaceY = getNodeSurfaceY(nextNode);
+        float desiredPitch = targetSurfaceY > mc.thePlayer.posY + 0.4 ? -6.0F : 10.0F;
+        mc.thePlayer.rotationPitch += (desiredPitch - mc.thePlayer.rotationPitch) * 0.25F;
+
+        // Rolling progress detection over 10-tick window
+        navProgressTickCounter++;
+        if (navProgressTickCounter >= 10) {
+            double netMove = Math.sqrt(
+                    Math.pow(mc.thePlayer.posX - navAnchorX, 2)
+                    + Math.pow(mc.thePlayer.posY - navAnchorY, 2)
+                    + Math.pow(mc.thePlayer.posZ - navAnchorZ, 2)
+            );
+            navAnchorX = mc.thePlayer.posX;
+            navAnchorY = mc.thePlayer.posY;
+            navAnchorZ = mc.thePlayer.posZ;
+            navProgressTickCounter = 0;
+            if (netMove < 0.45) {
+                navNoProgressTicks += 10;
+            } else {
+                navNoProgressTicks = 0;
+                hotmStuckTicks = 0;
+            }
+        }
+
+        double stepMoved = Math.hypot(mc.thePlayer.posX - lastHotmX, mc.thePlayer.posZ - lastHotmZ);
+        lastHotmX = mc.thePlayer.posX;
+        lastHotmZ = mc.thePlayer.posZ;
+        if (stepMoved < 0.03) {
+            hotmStuckTicks++;
+        } else if (navNoProgressTicks == 0) {
+            hotmStuckTicks = Math.max(0, hotmStuckTicks - 2);
+        }
+
+        int stuckScore = Math.max(hotmStuckTicks, navNoProgressTicks);
+
+        // Stage 3: Blacklist stuck node and force fresh A* replan around obstacle
+        if (stuckScore >= 36) {
+            blacklistNavNode(nextNode, 20000L);
+            clearAStarPath();
+            releaseMovementKeys();
+            hotmStuckTicks = 0;
+            navNoProgressTicks = 0;
+            activeAStarFailCount++;
+            if (activeAStarFailCount >= 3) {
+                activeAStarFailCount = 0;
+                return -1;
+            }
+            return 0;
+        }
+
+        // Stage 2: Back up + jump to un-wedge from corners, braziers, or overhangs
+        if (stuckScore >= 24) {
+            int avoid = computeShoulderAvoidance(mc.thePlayer.rotationYaw);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), false);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindBack.getKeyCode(), true);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), mc.thePlayer.onGround);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), avoid < 0 || (avoid == 0 && (stuckScore / 6) % 2 == 0));
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), avoid > 0 || (avoid == 0 && (stuckScore / 6) % 2 == 1));
+            mc.thePlayer.setSprinting(false);
+            return 0;
+        }
+
+        // Stage 1: Smart open-side strafe + jump to clear stair lips/block edges
+        if (stuckScore >= 12) {
+            int avoid = computeShoulderAvoidance(mc.thePlayer.rotationYaw);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindBack.getKeyCode(), false);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), true);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), mc.thePlayer.onGround);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), avoid > 0 || (avoid == 0 && (stuckScore / 6) % 2 == 0));
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), avoid < 0 || (avoid == 0 && (stuckScore / 6) % 2 == 1));
+            return 0;
+        }
+
+        // Normal smooth path following with doorway/stair shoulder centering
+        boolean aligned = Math.abs(yawDiff) < 38.0F;
+        double hDistNext = Math.hypot((nextNode.getX() + 0.5) - mc.thePlayer.posX, (nextNode.getZ() + 0.5) - mc.thePlayer.posZ);
+        boolean nextNeedsJump = (targetSurfaceY > mc.thePlayer.posY + 0.58 && hDistNext < 1.85)
+                || (mc.thePlayer.isCollidedHorizontally && mc.thePlayer.onGround && !isWalkableHalfStep(nextNode));
+        int nudge = computeShoulderAvoidance(targetYaw);
+
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindBack.getKeyCode(), false);
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindSneak.getKeyCode(), false);
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), aligned && nudge < 0);
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), aligned && nudge > 0);
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), aligned);
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), aligned && nextNeedsJump);
+        mc.thePlayer.setSprinting(aligned && Math.abs(yawDiff) < 18.0F && !nextNeedsJump && nudge == 0);
+        return 0;
     }
 
     private boolean dropOneJunkStack() {
@@ -2470,6 +3536,21 @@ public class FakepixelSuite {
     }
 
     private void equipBestMiningTool() {
+        long now = System.currentTimeMillis();
+        boolean checkFuelNow = (now - lastFuelCheckMs >= 2000L) || lastFuelPct < 0;
+        if (checkFuelNow) {
+            lastFuelCheckMs = now;
+        } else {
+            ItemStack held = mc.thePlayer.getHeldItem();
+            if (held != null) {
+                String hn = strip(held.getDisplayName()).toLowerCase(Locale.ROOT);
+                if ((hn.contains("drill") && !warnedLowFuel) || hn.contains("gauntlet")
+                        || hn.contains("pickonimbus") || hn.contains("pickaxe")) {
+                    return;
+                }
+            }
+        }
+
         int bestSlot = -1;
         int bestPriority = -1;
 
@@ -2479,7 +3560,7 @@ public class FakepixelSuite {
             String n = strip(s.getDisplayName()).toLowerCase(Locale.ROOT);
             int prio = -1;
             if (n.contains("drill")) {
-                int fuelPct = readDrillFuelPercent(s);
+                int fuelPct = checkFuelNow ? readDrillFuelPercent(s) : lastFuelPct;
                 if (fuelPct >= 0 && fuelPct < config.hotmMinFuelPercent) {
                     if (!warnedLowFuel) {
                         warnedLowFuel = true;
@@ -2776,6 +3857,10 @@ public class FakepixelSuite {
         String type = "";
         if (lower.contains("titanium")) type = "TITANIUM";
         else if (lower.contains("mithril")) type = "MITHRIL";
+        else if (lower.contains("umber")) type = "UMBER";
+        else if (lower.contains("tungsten")) type = "TUNGSTEN";
+        else if (lower.contains("glacite mite")) type = "GLACITE_MITE";
+        else if (lower.contains("glacite") && !lower.contains("walker")) type = "GLACITE";
         else if (lower.contains("hard stone")) type = "HARD_STONE";
         else if (lower.contains("chest looter") || (lower.contains("open") && lower.contains("chest"))) type = "CHEST_LOOTER";
         else if (lower.contains("ruby") && !lower.contains("crystal")) type = "GEM_RUBY";
@@ -2815,6 +3900,8 @@ public class FakepixelSuite {
         else if (lower.contains("goblin holdout") || "GEM_AMBER".equals(type)) zone = "Goblin Holdout";
         else if (lower.contains("magma fields") || "YOG".equals(type) || "GEM_TOPAZ".equals(type)) zone = "Magma Fields";
         else if (lower.contains("crystal nucleus")) zone = "Crystal Nucleus";
+        else if (lower.contains("glacite tunnels") || "UMBER".equals(type) || "TUNGSTEN".equals(type) || "GLACITE".equals(type) || "GLACITE_MITE".equals(type)) zone = "Glacite Tunnels";
+        else if (lower.contains("base camp")) zone = "Dwarven Base Camp";
 
         for (CommissionTask existing : outList) {
             if (existing.type.equals(type) && existing.zone.equals(zone)) {
@@ -3040,7 +4127,8 @@ public class FakepixelSuite {
                 || ("CORLEONE".equals(type) && name.contains("corleone"))
                 || ("AUTOMATON".equals(type) && name.contains("automaton"))
                 || ("SLUDGE".equals(type) && name.contains("sludge"))
-                || ("YOG".equals(type) && name.contains("yog"));
+                || ("YOG".equals(type) && name.contains("yog"))
+                || ("GLACITE_MITE".equals(type) && name.contains("glacite mite"));
     }
 
     // Smoothly rotates toward target; returns true when crosshair is within 14 degrees of target
@@ -3074,7 +4162,7 @@ public class FakepixelSuite {
     @SubscribeEvent
     public void onRenderWorldLast(RenderWorldLastEvent event) {
         if (mc.thePlayer == null || mc.theWorld == null || mc.getRenderManager() == null) return;
-        if (!config.miningEnabled && !config.dungeonEnabled && !config.hotmEnabled) return;
+        if (!config.miningEnabled && !config.dungeonEnabled && !config.hotmEnabled && !gotoActive) return;
 
         double viewerX = mc.getRenderManager().viewerPosX;
         double viewerY = mc.getRenderManager().viewerPosY;
@@ -3103,7 +4191,8 @@ public class FakepixelSuite {
                     }
                 }
             }
-            for (EspBlock eb : cachedEspBlocks) {
+            List<EspBlock> espSnap = new ArrayList<EspBlock>(cachedEspBlocks);
+            for (EspBlock eb : espSnap) {
                 if (eb == null || eb.pos == null) continue;
                 BlockPos pos = eb.pos;
                 if (eb.kind == ESP_TITANIUM) {
@@ -3116,7 +4205,7 @@ public class FakepixelSuite {
             }
         }
 
-        if (config.hotmEnabled) {
+        if (config.hotmEnabled || gotoActive) {
             if (hotmTargetBlock != null) {
                 drawBox(hotmTargetBlock.getX() - viewerX, hotmTargetBlock.getY() - viewerY, hotmTargetBlock.getZ() - viewerZ,
                         1.0, 1.0, 0.1F, 1.0F, 0.2F, 0.95F);
@@ -3128,6 +4217,33 @@ public class FakepixelSuite {
             if (hotmTargetChest != null) {
                 drawBox(hotmTargetChest.getX() - viewerX, hotmTargetChest.getY() - viewerY, hotmTargetChest.getZ() - viewerZ,
                         1.0, 1.0, 1.0F, 0.85F, 0.0F, 0.95F);
+            }
+            List<BlockPos> pathSnap = activeAStarPath;
+            int pathIdx = activeAStarIndex;
+            if (pathSnap != null && !pathSnap.isEmpty() && pathIdx >= 0 && pathIdx < pathSnap.size()) {
+                double prevX = mc.thePlayer.posX - viewerX;
+                double prevY = mc.thePlayer.posY + 0.35 - viewerY;
+                double prevZ = mc.thePlayer.posZ - viewerZ;
+                for (int i = pathIdx; i < pathSnap.size(); i++) {
+                    BlockPos p = pathSnap.get(i);
+                    if (p == null) continue;
+                    double nx = p.getX() + 0.5 - viewerX;
+                    double ny = p.getY() + 0.35 - viewerY;
+                    double nz = p.getZ() + 0.5 - viewerZ;
+                    drawLine(prevX, prevY, prevZ, nx, ny, nz, 0.15F, 1.0F, 0.35F, 0.95F);
+                    prevX = nx;
+                    prevY = ny;
+                    prevZ = nz;
+                }
+            }
+            List<Waypoint> macroSnap = new ArrayList<Waypoint>(activeMacroChain);
+            int macroIdx = activeMacroIndex;
+            if (!macroSnap.isEmpty() && macroIdx >= 0 && macroIdx < macroSnap.size()) {
+                for (int i = macroIdx; i < macroSnap.size(); i++) {
+                    Waypoint mw = macroSnap.get(i);
+                    if (mw == null) continue;
+                    drawBox(mw.x - viewerX, mw.y - viewerY, mw.z - viewerZ, 1.0, 2.0, 1.0F, 0.9F, 0.2F, 0.75F);
+                }
             }
             List<Waypoint> activeRoute = config.zoneRoutes.get(activeCommZone);
             if (activeRoute != null && !activeRoute.isEmpty()) {
@@ -3251,6 +4367,7 @@ public class FakepixelSuite {
         if (config.miningEnabled) active.append(EnumChatFormatting.LIGHT_PURPLE).append("[MINE] ");
         if (config.dungeonEnabled) active.append(EnumChatFormatting.RED).append("[DUNG] ");
         if (config.hotmEnabled) active.append(EnumChatFormatting.BLUE).append("[HOTM:").append(hotmState.name()).append("] ");
+        if (gotoActive) active.append(EnumChatFormatting.GREEN).append("[GOTO:").append(gotoTargetLabel).append("] ");
         lines.add(active.length() > 0 ? active.toString() : EnumChatFormatting.GRAY + "Suite modules OFF");
 
         if (config.hotmEnabled) {
@@ -3260,8 +4377,11 @@ public class FakepixelSuite {
                 String commLabel = activeCommType.isEmpty() ? "Scanning..." : activeCommType
                         + (activeCommZone.isEmpty() ? "" : " @ " + activeCommZone)
                         + (activeComm != null ? String.format(Locale.US, " (%.0f%%)", activeComm.progressPct) : "");
+                String pathTag = (!activeAStarPath.isEmpty() && activeAStarIndex < activeAStarPath.size())
+                        ? (" | A*:" + (activeAStarPath.size() - activeAStarIndex) + "n") : "";
+                String zoneTag = currentScoreboardZone.isEmpty() ? "" : (" | Now:" + currentScoreboardZone);
                 lines.add(EnumChatFormatting.AQUA + "HOTM Comm: " + EnumChatFormatting.WHITE + commLabel
-                        + EnumChatFormatting.GRAY + " [" + trackedCommissions.size() + " tracked]");
+                        + EnumChatFormatting.GRAY + zoneTag + pathTag);
             }
 
             double hotmHrs = hotmStartTimeMs > 0L ? Math.max((System.currentTimeMillis() - hotmStartTimeMs) / 3600000.0, 0.001) : 1.0;
@@ -3287,6 +4407,14 @@ public class FakepixelSuite {
                 }
                 lines.add(extra.toString().trim());
             }
+        } else if (gotoActive && gotoTargetPos != null) {
+            double remDist = mc.thePlayer.getDistance(gotoTargetPos.getX() + 0.5, gotoTargetPos.getY(), gotoTargetPos.getZ() + 0.5);
+            String mTag = activeMacroChain.isEmpty() ? "" : (" | M:" + Math.min(activeMacroIndex + 1, activeMacroChain.size()) + "/" + activeMacroChain.size());
+            String aTag = (!activeAStarPath.isEmpty() && activeAStarIndex < activeAStarPath.size())
+                    ? (" | A*:" + (activeAStarPath.size() - activeAStarIndex) + "n") : "";
+            String zTag = currentScoreboardZone.isEmpty() ? "" : (" | Now:" + currentScoreboardZone);
+            lines.add(EnumChatFormatting.GREEN + String.format(Locale.US, "Goto: %s (%.0fm)", gotoTargetLabel, remDist)
+                    + EnumChatFormatting.GRAY + zTag + mTag + aTag);
         }
 
         if (config.bazaarEnabled && !bazaarFlips.isEmpty()) {
@@ -3583,6 +4711,9 @@ public class FakepixelSuite {
                 hotmStartTimeMs = System.currentTimeMillis();
                 lootedChests.clear();
                 blacklistedBlocks.clear();
+                blacklistedNavNodes.clear();
+                clearMacroChain();
+                clearAStarPath();
                 sendMsg("HOTM session stats reset.");
             } else if (button.id == 11) {
                 saveConfig();
@@ -3717,6 +4848,34 @@ public class FakepixelSuite {
             }
         }
 
+        @Override
+        public List<String> addTabCompletionOptions(ICommandSender sender, String[] args, BlockPos pos) {
+            if (args.length == 1) {
+                return getListOfStringsMatchingLastWord(args,
+                        "start", "stop", "gui", "status", "buy", "craft", "sell", "stash",
+                        "delay", "jitter", "preset", "presets", "save", "load", "scan", "hud", "reset");
+            }
+            if (args.length == 2) {
+                String sub = args[0].toLowerCase(Locale.ROOT);
+                if ("sell".equals(sub) || "stash".equals(sub)) {
+                    return getListOfStringsMatchingLastWord(args, "on", "off");
+                }
+                if ("load".equals(sub)) {
+                    return getListOfStringsMatchingLastWord(args, config.abcPresets.keySet());
+                }
+                if ("preset".equals(sub)) {
+                    return getListOfStringsMatchingLastWord(args, "load");
+                }
+                if ("hud".equals(sub)) {
+                    return getListOfStringsMatchingLastWord(args, "toggle");
+                }
+            }
+            if (args.length == 3 && "preset".equalsIgnoreCase(args[0]) && "load".equalsIgnoreCase(args[1])) {
+                return getListOfStringsMatchingLastWord(args, config.abcPresets.keySet());
+            }
+            return Collections.emptyList();
+        }
+
         private void loadPreset(String name) {
             Preset p = config.abcPresets.get(name);
             if (p != null && p.buyItem != null && p.craftItem != null) {
@@ -3741,7 +4900,7 @@ public class FakepixelSuite {
 
         @Override
         public String getCommandUsage(ICommandSender sender) {
-            return "/fpmod <status|bz|ah|farm|mining|dungeon|hotm|wp|hud|signfilter|stop> [args]";
+            return "/fpmod <status|goto|bz|ah|farm|mining|dungeon|hotm|wp|hud|signfilter|stop> [args]";
         }
 
         @Override
@@ -3766,6 +4925,10 @@ public class FakepixelSuite {
             try {
                 if ("stop".equals(sub)) {
                     emergencyStopAll("Stopped via /fpmod stop.");
+                    return;
+                }
+                if ("goto".equals(sub)) {
+                    handleGotoCommand(args);
                     return;
                 }
                 if ("status".equals(sub)) {
@@ -3883,17 +5046,107 @@ public class FakepixelSuite {
                     }
                     return;
                 }
-                if ("hud".equals(sub) && args.length >= 3) {
-                    config.hudX = Math.max(0, Integer.parseInt(args[1]));
-                    config.hudY = Math.max(0, Integer.parseInt(args[2]));
-                    saveConfig();
-                    sendMsg("HUD moved to " + config.hudX + ", " + config.hudY);
+                if ("hud".equals(sub) && args.length >= 2) {
+                    if ("toggle".equalsIgnoreCase(args[1])) {
+                        config.hudVisible = !config.hudVisible;
+                        saveConfig();
+                        sendMsg("HUD: " + statusText(config.hudVisible));
+                    } else if ("mobile".equalsIgnoreCase(args[1])) {
+                        config.hudX = 10;
+                        config.hudY = 44;
+                        config.hudVisible = true;
+                        saveConfig();
+                        sendMsg("HUD moved to Mobile/Pojav preset (10, 44).");
+                    } else if ("reset".equalsIgnoreCase(args[1])) {
+                        config.hudX = 10;
+                        config.hudY = 10;
+                        config.hudVisible = true;
+                        saveConfig();
+                        sendMsg("HUD reset to (10, 10).");
+                    } else if (args.length >= 3) {
+                        config.hudX = Math.max(0, Integer.parseInt(args[1]));
+                        config.hudY = Math.max(0, Integer.parseInt(args[2]));
+                        saveConfig();
+                        sendMsg("HUD moved to " + config.hudX + ", " + config.hudY);
+                    }
                     return;
                 }
                 sendMsg(EnumChatFormatting.RED + "Unknown subcommand. Usage: " + getCommandUsage(sender));
             } catch (NumberFormatException e) {
                 sendMsg(EnumChatFormatting.RED + "Invalid number format.");
             }
+        }
+
+        private void handleGotoCommand(String[] args) {
+            if (args.length < 2) {
+                sendMsg(EnumChatFormatting.GOLD + "Usage: /fpmod goto <zone name | x y z | stop>");
+                sendMsg(EnumChatFormatting.GRAY + "Zones: Forge, Rampart's Quarry, Royal Mines, Cliffside Veins, Lava Springs, Upper Mines, Far Reserve, Goblin Burrows, Great Ice Wall, Dwarven Base Camp, Glacite Tunnels");
+                return;
+            }
+            if ("stop".equalsIgnoreCase(args[1]) || "off".equalsIgnoreCase(args[1])) {
+                gotoActive = false;
+                gotoTargetPos = null;
+                gotoTargetLabel = "";
+                clearMacroChain();
+                clearAStarPath();
+                releaseMovementKeys();
+                sendMsg("Auto-Goto stopped.");
+                return;
+            }
+            if (args.length >= 4) {
+                try {
+                    int gx = Integer.parseInt(args[1]);
+                    int gy = Integer.parseInt(args[2]);
+                    int gz = Integer.parseInt(args[3]);
+                    stopConflictingAutomation("goto");
+                    gotoTargetPos = new BlockPos(gx, gy, gz);
+                    gotoTargetLabel = gx + "," + gy + "," + gz;
+                    clearMacroChain();
+                    clearAStarPath();
+                    List<Waypoint> macro = computeDwarvenMacroPathToPos(gotoTargetPos);
+                    if (!macro.isEmpty()) activeMacroChain.addAll(macro);
+                    gotoActive = true;
+                    lastHotmX = mc.thePlayer.posX;
+                    lastHotmZ = mc.thePlayer.posZ;
+                    sendMsg(EnumChatFormatting.GREEN + "[Goto] Pathfinding to " + gotoTargetLabel + "...");
+                    return;
+                } catch (NumberFormatException ignored) {}
+            }
+            String query = joinArgs(args, 1).toLowerCase(Locale.ROOT);
+            String matchedZone = null;
+            Waypoint matchedWp = null;
+            if (query.contains("forge")) {
+                matchedZone = "The Forge";
+                matchedWp = new Waypoint("The Forge", 0, 148, -60);
+            } else if (query.contains("lift")) {
+                matchedZone = "The Lift";
+                matchedWp = new Waypoint("The Lift", -48, 200, -122);
+            } else if (query.contains("village")) {
+                matchedZone = "Dwarven Village";
+                matchedWp = new Waypoint("Dwarven Village", 0, 199, -100);
+            } else {
+                for (Map.Entry<String, Waypoint> e : config.zoneWaypoints.entrySet()) {
+                    if (e.getKey() != null && e.getKey().toLowerCase(Locale.ROOT).contains(query)) {
+                        matchedZone = e.getKey();
+                        matchedWp = e.getValue();
+                        break;
+                    }
+                }
+            }
+            if (matchedWp == null) {
+                sendMsg(EnumChatFormatting.RED + "Unknown zone '" + joinArgs(args, 1) + "'. Use coordinates or a Dwarven/Hollows zone name.");
+                return;
+            }
+            stopConflictingAutomation("goto");
+            gotoTargetLabel = matchedZone;
+            gotoTargetPos = new BlockPos(matchedWp.x, matchedWp.y, matchedWp.z);
+            clearAStarPath();
+            buildNavigationChainForZone(matchedZone);
+            if (activeMacroChain.isEmpty()) activeMacroChain.add(matchedWp);
+            gotoActive = true;
+            lastHotmX = mc.thePlayer.posX;
+            lastHotmZ = mc.thePlayer.posZ;
+            sendMsg(EnumChatFormatting.GREEN + "[Goto] Routing to " + matchedZone + " (" + activeMacroChain.size() + " macro waypoints)...");
         }
 
         private void handleHotmCommand(String[] args) {
@@ -4014,10 +5267,57 @@ public class FakepixelSuite {
                 hotmStartTimeMs = System.currentTimeMillis();
                 lootedChests.clear();
                 blacklistedBlocks.clear();
+                blacklistedNavNodes.clear();
+                clearMacroChain();
+                clearAStarPath();
                 sendMsg("HOTM session stats reset.");
             } else {
                 sendMsg(EnumChatFormatting.GOLD + "HOTM cmds: /fpmod hotm <on|off|gui|status|powder|tiprio|tiping|upgrade|autospend|mithrilmode|setwp|addnode|clearroute|setemissary|routes|ignorefull|dropjunk|autowarp|emissary|reset>");
             }
+        }
+
+        @Override
+        public List<String> addTabCompletionOptions(ICommandSender sender, String[] args, BlockPos pos) {
+            if (args.length == 1) {
+                return getListOfStringsMatchingLastWord(args,
+                        "status", "goto", "bz", "ah", "farm", "mining", "dungeon", "hotm", "wp", "hud", "signfilter", "stop");
+            }
+            String sub = args[0].toLowerCase(Locale.ROOT);
+            if (args.length == 2) {
+                if ("goto".equals(sub)) {
+                    List<String> opts = new ArrayList<String>(config.zoneWaypoints.keySet());
+                    opts.add("Forge");
+                    opts.add("The Lift");
+                    opts.add("Dwarven Village");
+                    opts.add("stop");
+                    return getListOfStringsMatchingLastWord(args, opts);
+                }
+                if ("hotm".equals(sub)) {
+                    return getListOfStringsMatchingLastWord(args,
+                            "on", "off", "gui", "status", "powder", "tiprio", "tiping", "upgrade",
+                            "autospend", "mithrilmode", "setwp", "addnode", "clearroute",
+                            "setemissary", "routes", "ignorefull", "dropjunk", "autowarp", "emissary", "reset");
+                }
+                if ("bz".equals(sub)) return getListOfStringsMatchingLastWord(args, "on", "off", "tax", "minroi");
+                if ("ah".equals(sub)) return getListOfStringsMatchingLastWord(args, "on", "off", "threshold");
+                if ("farm".equals(sub)) return getListOfStringsMatchingLastWord(args, "on", "off", "setangles", "config", "mode");
+                if ("mining".equals(sub)) return getListOfStringsMatchingLastWord(args, "on", "off", "automine");
+                if ("wp".equals(sub)) return getListOfStringsMatchingLastWord(args, "add", "clear", "list");
+                if ("hud".equals(sub)) return getListOfStringsMatchingLastWord(args, "mobile", "reset", "toggle");
+                if ("dungeon".equals(sub) || "signfilter".equals(sub)) return getListOfStringsMatchingLastWord(args, "on", "off");
+            }
+            if (args.length == 3 && "hotm".equals(sub)) {
+                String a1 = args[1].toLowerCase(Locale.ROOT);
+                if ("mithrilmode".equals(a1)) return getListOfStringsMatchingLastWord(args, "fast", "xp", "balanced");
+                if ("setwp".equals(a1) || "addnode".equals(a1) || "clearroute".equals(a1)) {
+                    return getListOfStringsMatchingLastWord(args, config.zoneWaypoints.keySet());
+                }
+                return getListOfStringsMatchingLastWord(args, "on", "off");
+            }
+            if (args.length == 3 && "farm".equals(sub) && "mode".equalsIgnoreCase(args[1])) {
+                return getListOfStringsMatchingLastWord(args, "ad", "ws");
+            }
+            return Collections.emptyList();
         }
 
         private boolean parseToggle(String[] args, int idx, boolean current) {
@@ -4253,7 +5553,7 @@ public class FakepixelSuite {
         // Dungeon config
         public boolean dungeonChestEsp = true;
 
-        // HOTM v6.4.0 config
+        // HOTM v6.7.0 config
         public boolean hotmPowderGrindMode = false;
         public String hotmMithrilMode = "fast";
         public boolean hotmPrioritizeTitanium = true;
@@ -4271,7 +5571,9 @@ public class FakepixelSuite {
                 "Quick Forge", "Luck of the Cave", "Sky Mall", "Efficient Miner",
                 "Mole", "Great Explorer", "Powder Buff", "Professional",
                 "Fortunate", "Mining Speed II", "Mining Fortune II",
-                "Mining Master", "Core of the Mountain", "Peak of the Mountain"
+                "Mining Master", "Surveyor", "Subzero Mining", "Eager Adventurer",
+                "Dead Man's Chest", "Mineshaft Mayhem", "Gemstone Infusion",
+                "Gifts from the Departed", "Core of the Mountain", "Peak of the Mountain"
         ));
         public Map<String, Integer> hotmPerkTargetLevels = new LinkedHashMap<String, Integer>();
         public Map<String, Waypoint> zoneWaypoints = new HashMap<String, Waypoint>();
@@ -4315,7 +5617,9 @@ public class FakepixelSuite {
                         "Quick Forge", "Luck of the Cave", "Sky Mall", "Efficient Miner",
                         "Mole", "Great Explorer", "Powder Buff", "Professional",
                         "Fortunate", "Mining Speed II", "Mining Fortune II",
-                        "Mining Master", "Core of the Mountain", "Peak of the Mountain"
+                        "Mining Master", "Surveyor", "Subzero Mining", "Eager Adventurer",
+                        "Dead Man's Chest", "Mineshaft Mayhem", "Gemstone Infusion",
+                        "Gifts from the Departed", "Core of the Mountain", "Peak of the Mountain"
                 ));
             }
             removeNulls(hotmPerkPriority);
@@ -4339,24 +5643,31 @@ public class FakepixelSuite {
                 hotmPerkTargetLevels.put("Mining Speed II", 30);
                 hotmPerkTargetLevels.put("Mining Fortune II", 30);
                 hotmPerkTargetLevels.put("Mining Master", 10);
+                hotmPerkTargetLevels.put("Surveyor", 20);
+                hotmPerkTargetLevels.put("Subzero Mining", 50);
+                hotmPerkTargetLevels.put("Eager Adventurer", 50);
+                hotmPerkTargetLevels.put("Dead Man's Chest", 30);
+                hotmPerkTargetLevels.put("Gifts from the Departed", 50);
                 hotmPerkTargetLevels.put("Core of the Mountain", 5);
                 hotmPerkTargetLevels.put("Peak of the Mountain", 5);
             }
             if (zoneWaypoints == null) zoneWaypoints = new HashMap<String, Waypoint>();
             if (!zoneWaypoints.containsKey("Royal Mines")) zoneWaypoints.put("Royal Mines", new Waypoint("Royal Mines", 130, 154, 30));
             if (!zoneWaypoints.containsKey("Cliffside Veins")) zoneWaypoints.put("Cliffside Veins", new Waypoint("Cliffside Veins", 40, 128, 40));
-            if (!zoneWaypoints.containsKey("Goblin Burrows")) zoneWaypoints.put("Goblin Burrows", new Waypoint("Goblin Burrows", -130, 144, 140));
-            if (!zoneWaypoints.containsKey("Great Ice Wall")) zoneWaypoints.put("Great Ice Wall", new Waypoint("Great Ice Wall", 0, 128, 160));
+            if (!zoneWaypoints.containsKey("Goblin Burrows")) zoneWaypoints.put("Goblin Burrows", new Waypoint("Goblin Burrows", -135, 146, 142));
+            if (!zoneWaypoints.containsKey("Great Ice Wall")) zoneWaypoints.put("Great Ice Wall", new Waypoint("Great Ice Wall", 0, 130, 155));
             if (!zoneWaypoints.containsKey("Lava Springs")) zoneWaypoints.put("Lava Springs", new Waypoint("Lava Springs", 60, 197, -15));
-            if (!zoneWaypoints.containsKey("Rampart's Quarry")) zoneWaypoints.put("Rampart's Quarry", new Waypoint("Rampart's Quarry", -100, 150, -20));
-            if (!zoneWaypoints.containsKey("Upper Mines")) zoneWaypoints.put("Upper Mines", new Waypoint("Upper Mines", -130, 174, -50));
-            if (!zoneWaypoints.containsKey("Far Reserve")) zoneWaypoints.put("Far Reserve", new Waypoint("Far Reserve", -160, 148, 15));
+            if (!zoneWaypoints.containsKey("Rampart's Quarry")) zoneWaypoints.put("Rampart's Quarry", new Waypoint("Rampart's Quarry", -66, 141, 10));
+            if (!zoneWaypoints.containsKey("Upper Mines")) zoneWaypoints.put("Upper Mines", new Waypoint("Upper Mines", -112, 170, -70));
+            if (!zoneWaypoints.containsKey("Far Reserve")) zoneWaypoints.put("Far Reserve", new Waypoint("Far Reserve", -155, 151, 20));
             if (!zoneWaypoints.containsKey("Crystal Nucleus")) zoneWaypoints.put("Crystal Nucleus", new Waypoint("Crystal Nucleus", 513, 106, 513));
             if (!zoneWaypoints.containsKey("Jungle")) zoneWaypoints.put("Jungle", new Waypoint("Jungle", 350, 105, 350));
             if (!zoneWaypoints.containsKey("Mithril Deposits")) zoneWaypoints.put("Mithril Deposits", new Waypoint("Mithril Deposits", 670, 105, 350));
             if (!zoneWaypoints.containsKey("Precursor Remnants")) zoneWaypoints.put("Precursor Remnants", new Waypoint("Precursor Remnants", 670, 105, 670));
             if (!zoneWaypoints.containsKey("Goblin Holdout")) zoneWaypoints.put("Goblin Holdout", new Waypoint("Goblin Holdout", 350, 105, 670));
             if (!zoneWaypoints.containsKey("Magma Fields")) zoneWaypoints.put("Magma Fields", new Waypoint("Magma Fields", 513, 55, 513));
+            if (!zoneWaypoints.containsKey("Dwarven Base Camp")) zoneWaypoints.put("Dwarven Base Camp", new Waypoint("Dwarven Base Camp", 0, 120, 200));
+            if (!zoneWaypoints.containsKey("Glacite Tunnels")) zoneWaypoints.put("Glacite Tunnels", new Waypoint("Glacite Tunnels", 0, 118, 250));
 
             if (zoneRoutes == null) zoneRoutes = new HashMap<String, List<Waypoint>>();
             for (List<Waypoint> route : zoneRoutes.values()) {
