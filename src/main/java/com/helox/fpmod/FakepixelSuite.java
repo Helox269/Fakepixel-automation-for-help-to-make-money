@@ -11,6 +11,7 @@ import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiChat;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.GuiTextField;
+import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.gui.inventory.GuiChest;
 import net.minecraft.client.network.NetworkPlayerInfo;
 import net.minecraft.client.renderer.GlStateManager;
@@ -42,7 +43,10 @@ import net.minecraft.util.BlockPos;
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.ChatStyle;
 import net.minecraft.util.EnumChatFormatting;
+import net.minecraft.util.EnumFacing;
+import net.minecraft.util.IChatComponent;
 import net.minecraft.util.MovingObjectPosition;
+import net.minecraft.util.Vec3;
 import net.minecraftforge.client.ClientCommandHandler;
 import net.minecraftforge.client.event.ClientChatReceivedEvent;
 import net.minecraftforge.client.event.GuiOpenEvent;
@@ -73,6 +77,8 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -86,16 +92,23 @@ public class FakepixelSuite {
 
     public static final String MODID = "fpmod";
     public static final String NAME = "Fakepixel All-in-One Suite";
-    public static final String VERSION = "6.1.0";
+    public static final String VERSION = "6.2.1";
 
     private static final Minecraft mc = Minecraft.getMinecraft();
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Random RANDOM = new Random();
     private static final Pattern NUMBER_PATTERN = Pattern.compile("([0-9][0-9,]*(?:\\.[0-9]+)?)([kmb])?\\b");
     private static final Pattern PROFIT_PATTERN = Pattern.compile("for ([0-9][0-9,]*(?:\\.[0-9]+)?)([kmb]?) coins");
+    private static final Pattern PERCENT_PATTERN = Pattern.compile("([0-9]+(?:\\.[0-9]+)?)%");
+    private static final Pattern POWDER_PATTERN = Pattern.compile("\\+?([0-9][0-9,]*)\\s*(mithril|gemstone|glacite)?\\s*powder");
+    private static final Pattern FUEL_PATTERN = Pattern.compile("fuel:\\s*([0-9][0-9,]*)\\s*/\\s*([0-9][0-9,]*)");
+    private static final Pattern PERK_LEVEL_PATTERN = Pattern.compile("^level\\s+([0-9]+)");
     private static final int[] BAZAAR_CATEGORY_SLOTS = new int[] { 18, 9, 0, 27, 36 };
     private static final String[] RARITY_KEYWORDS = new String[] {
             "DIVINE", "MYTHIC", "LEGENDARY", "EPIC", "RARE", "UNCOMMON", "COMMON", "SPECIAL"
+    };
+    private static final String[] EMISSARY_NAMES = new String[] {
+            "emissary", "king", "ceanna", "carlton", "braum", "eliza", "fraiser", "sisko", "wilson"
     };
 
     private static File configFile;
@@ -171,25 +184,74 @@ public class FakepixelSuite {
     private static boolean miningHoldingAttack = false;
 
     // =========================================================================
-    // MODULE 6: AUTO HOTM & COMMISSION BOT STATE
+    // MODULE 6: AUTO HOTM & COMMISSION BOT STATE (v6.2.1 HARDENED)
     // =========================================================================
     private enum HotmState {
         IDLE,
         SCAN_COMMISSIONS,
         NAVIGATE_ZONE,
+        SEEK_VEIN,
         EXECUTE_MINING,
         EXECUTE_COMBAT,
+        POWDER_GRIND,
+        LOOT_CHEST,
         CLAIM_COMMISSION,
+        NAVIGATE_EMISSARY,
         UNLOCK_HOTM_TREE
     }
 
+    private static class CommissionTask {
+        String rawLine;
+        String type;
+        String zone;
+        double progressPct;
+        boolean complete;
+
+        CommissionTask(String rawLine, String type, String zone, double progressPct, boolean complete) {
+            this.rawLine = rawLine;
+            this.type = type;
+            this.zone = zone;
+            this.progressPct = progressPct;
+            this.complete = complete;
+        }
+    }
+
     private static HotmState hotmState = HotmState.IDLE;
+    private static final List<CommissionTask> trackedCommissions = new ArrayList<CommissionTask>();
+    private static CommissionTask activeComm = null;
     private static String activeCommType = "";
     private static String activeCommZone = "";
+    private static int activeRouteNodeIndex = 0;
     private static BlockPos hotmTargetBlock = null;
+    private static BlockPos hotmSeekBlock = null;
+    private static BlockPos hotmTargetChest = null;
     private static EntityLivingBase hotmTargetMob = null;
     private static int hotmTickCooldown = 0;
+    private static int hotmStuckTicks = 0;
+    private static int hotmMiningTicks = 0;
+    private static int hotmChestTicks = 0;
+    private static int hotmScanRetries = 0;
+    private static int hotmGuiClicks = 0;
+    private static int hotmGuiWaitTicks = 0;
+    private static int hotmHudRefreshTicks = 0;
+    private static int hotmCommsCompleted = 0;
+    private static int hotmCommsSinceUpgrade = 0;
+    private static long hotmStartTimeMs = 0L;
+    private static long hotmSessionPowder = 0L;
+    private static double lastHotmX = 0.0;
+    private static double lastHotmZ = 0.0;
     private static boolean pendingHotmUpgrade = false;
+    private static boolean oneShotHotmUpgrade = false;
+    private static int oneShotUpgradeTicks = 0;
+    private static int oneShotUpgradeCooldown = 0;
+    private static boolean pickaxeAbilityReady = true;
+    private static long lastPickaxeAbilityMs = 0L;
+    private static long lastWarpMs = 0L;
+    private static int lastFuelPct = -1;
+    private static boolean warnedLowFuel = false;
+    private static String activeDwarvenEvent = "";
+    private static long dwarvenEventExpireMs = 0L;
+    private static final Set<BlockPos> lootedChests = new HashSet<BlockPos>();
 
     @Mod.EventHandler
     public void init(FMLInitializationEvent event) {
@@ -222,7 +284,7 @@ public class FakepixelSuite {
     }
 
     // =========================================================================
-    // INPUT & EMERGENCY STOP (WORKS BOTH IN-GAME AND INSIDE GUIS)
+    // INPUT, MUTUAL-EXCLUSION & EMERGENCY STOP
     // =========================================================================
     @SubscribeEvent
     public void onGuiOpen(GuiOpenEvent event) {
@@ -230,19 +292,24 @@ public class FakepixelSuite {
             draggingHud = false;
             saveConfig();
         }
+        // Release held movement/attack keys whenever any GUI opens so keys never get stuck
+        if (event.gui != null && (config.farmingEnabled || config.hotmEnabled || miningHoldingAttack)) {
+            releaseMovementKeys();
+            miningHoldingAttack = false;
+        }
     }
 
     @SubscribeEvent
     public void onGuiKeyInput(GuiScreenEvent.KeyboardInputEvent.Pre event) {
-        if (mc.thePlayer == null) return;
+        if (mc.thePlayer == null || mc.theWorld == null) return;
         if (!Keyboard.getEventKeyState() || Keyboard.isRepeatEvent()) return;
         int code = Keyboard.getEventKey();
         if (code == Keyboard.KEY_NONE) return;
 
-        if (code == keyEmergencyStop.getKeyCode()) {
+        if (keyEmergencyStop != null && code == keyEmergencyStop.getKeyCode()) {
             emergencyStopAll("Emergency Stop key pressed inside GUI.");
             event.setCanceled(true);
-        } else if (code == keyAbcToggle.getKeyCode() && mc.currentScreen instanceof GuiChest) {
+        } else if (keyAbcToggle != null && code == keyAbcToggle.getKeyCode() && mc.currentScreen instanceof GuiChest) {
             toggleAutoBZ();
             event.setCanceled(true);
         }
@@ -250,7 +317,7 @@ public class FakepixelSuite {
 
     @SubscribeEvent
     public void onKeyInput(InputEvent.KeyInputEvent event) {
-        if (mc.thePlayer == null) return;
+        if (mc.thePlayer == null || mc.theWorld == null) return;
 
         if (keyEmergencyStop.isPressed()) {
             emergencyStopAll("Emergency Stop key pressed.");
@@ -275,11 +342,7 @@ public class FakepixelSuite {
             sendMsg("AH BIN Sniper: " + statusText(config.ahSniperEnabled));
         }
         if (keyFarming.isPressed()) {
-            config.farmingEnabled = !config.farmingEnabled;
-            if (!config.farmingEnabled) releaseMovementKeys();
-            else resetFarmState();
-            saveConfig();
-            sendMsg("24/7 Farming Macro: " + statusText(config.farmingEnabled));
+            setFarmingEnabled(!config.farmingEnabled);
         }
         if (keyMining.isPressed()) {
             config.miningEnabled = !config.miningEnabled;
@@ -296,33 +359,106 @@ public class FakepixelSuite {
             sendMsg("Dungeons & Slayers ESP: " + statusText(config.dungeonEnabled));
         }
         if (keyHOTM.isPressed()) {
-            config.hotmEnabled = !config.hotmEnabled;
-            if (config.hotmEnabled) {
-                hotmState = HotmState.SCAN_COMMISSIONS;
-                activeCommType = "";
-                activeCommZone = "";
-            } else {
-                hotmState = HotmState.IDLE;
-                releaseMovementKeys();
-            }
-            saveConfig();
-            sendMsg("Auto HOTM & Commission Bot: " + statusText(config.hotmEnabled));
+            toggleAutoHOTM(!config.hotmEnabled);
         }
     }
 
-    private static void setAutoBZ(boolean enable) {
-        config.abcEnabled = enable;
-        abcStateTicks = 0;
-        abcEmptyRetries = 0;
-        abcCategoryIndex = 0;
-        abcConsecutiveTimeouts = 0;
+    private static void stopConflictingAutomation(String keepModule) {
+        if (!"abc".equals(keepModule) && config.abcEnabled) {
+            config.abcEnabled = false;
+            abcState = AbcState.IDLE;
+        }
+        if (!"farm".equals(keepModule) && config.farmingEnabled) {
+            config.farmingEnabled = false;
+        }
+        if (!"hotm".equals(keepModule) && config.hotmEnabled) {
+            config.hotmEnabled = false;
+            hotmState = HotmState.IDLE;
+            hotmTargetBlock = null;
+            hotmSeekBlock = null;
+            hotmTargetChest = null;
+            hotmTargetMob = null;
+        }
+        if (miningHoldingAttack) {
+            miningHoldingAttack = false;
+        }
+        releaseMovementKeys();
+    }
+
+    private static void setFarmingEnabled(boolean enable) {
         if (enable) {
+            stopConflictingAutomation("farm");
+            config.farmingEnabled = true;
+            resetFarmState();
+        } else {
+            config.farmingEnabled = false;
+            releaseMovementKeys();
+        }
+        saveConfig();
+        sendMsg("24/7 Farming Macro: " + statusText(config.farmingEnabled));
+    }
+
+    private static void toggleAutoHOTM(boolean enable) {
+        if (enable) {
+            stopConflictingAutomation("hotm");
+            config.hotmEnabled = true;
+            if (hotmStartTimeMs == 0L) hotmStartTimeMs = System.currentTimeMillis();
+            activeComm = null;
+            activeCommType = "";
+            activeCommZone = "";
+            hotmTargetBlock = null;
+            hotmSeekBlock = null;
+            hotmTargetChest = null;
+            hotmTargetMob = null;
+            hotmStuckTicks = 0;
+            hotmMiningTicks = 0;
+            hotmScanRetries = 0;
+            hotmGuiClicks = 0;
+            hotmGuiWaitTicks = 0;
+            hotmHudRefreshTicks = 0;
+            activeRouteNodeIndex = 0;
+            warnedLowFuel = false;
+            if (mc.thePlayer != null) {
+                lastHotmX = mc.thePlayer.posX;
+                lastHotmZ = mc.thePlayer.posZ;
+            }
+            hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.SCAN_COMMISSIONS;
+        } else {
+            config.hotmEnabled = false;
+            hotmState = HotmState.IDLE;
+            hotmTargetBlock = null;
+            hotmSeekBlock = null;
+            hotmTargetChest = null;
+            hotmTargetMob = null;
+            hotmGuiClicks = 0;
+            hotmGuiWaitTicks = 0;
+            releaseMovementKeys();
+        }
+        saveConfig();
+        sendMsg("Auto HOTM & Commission Bot: " + statusText(config.hotmEnabled)
+                + (config.hotmEnabled && config.hotmPowderGrindMode ? EnumChatFormatting.AQUA + " (Powder Grind Mode)" : ""));
+    }
+
+    private static void setAutoBZ(boolean enable) {
+        if (enable) {
+            if (config.abcBuyItem == null || config.abcBuyItem.trim().isEmpty()
+                    || config.abcCraftItem == null || config.abcCraftItem.trim().isEmpty()) {
+                sendMsg(EnumChatFormatting.RED + "[AutoBZ] Buy/Craft item names cannot be empty. Press 'O' to configure.");
+                return;
+            }
+            stopConflictingAutomation("abc");
+            config.abcEnabled = true;
             abcState = AbcState.OPEN_BAZAAR;
             if (abcStartTime == 0L) abcStartTime = System.currentTimeMillis();
             abcTickCooldown = 4;
         } else {
+            config.abcEnabled = false;
             abcState = AbcState.IDLE;
         }
+        abcStateTicks = 0;
+        abcEmptyRetries = 0;
+        abcCategoryIndex = 0;
+        abcConsecutiveTimeouts = 0;
         saveConfig();
         sendMsg("AutoBazaarCrafter: " + statusText(config.abcEnabled)
                 + EnumChatFormatting.GRAY + " (" + config.abcBuyItem + " -> " + config.abcCraftItem + ")");
@@ -339,6 +475,14 @@ public class FakepixelSuite {
         config.miningAutoMine = false;
         abcState = AbcState.IDLE;
         hotmState = HotmState.IDLE;
+        hotmTargetBlock = null;
+        hotmSeekBlock = null;
+        hotmTargetChest = null;
+        hotmTargetMob = null;
+        pendingHotmUpgrade = false;
+        oneShotHotmUpgrade = false;
+        hotmGuiClicks = 0;
+        hotmGuiWaitTicks = 0;
         miningHoldingAttack = false;
         releaseMovementKeys();
         saveConfig();
@@ -346,11 +490,14 @@ public class FakepixelSuite {
     }
 
     private static void releaseMovementKeys() {
+        if (mc == null || mc.gameSettings == null) return;
         KeyBinding.setKeyBindState(mc.gameSettings.keyBindAttack.getKeyCode(), false);
         KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), false);
         KeyBinding.setKeyBindState(mc.gameSettings.keyBindBack.getKeyCode(), false);
         KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), false);
         KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), false);
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), false);
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindSneak.getKeyCode(), false);
     }
 
     @SubscribeEvent
@@ -365,11 +512,21 @@ public class FakepixelSuite {
             releaseMovementKeys();
         }
         farmInitialized = false;
+        pendingHotmUpgrade = false;
+        oneShotHotmUpgrade = false;
+        hotmGuiClicks = 0;
+        hotmGuiWaitTicks = 0;
         cachedEspBlocks.clear();
         alertedAuctions.clear();
         profitableBazaarSlots.clear();
         snipeSlots.clear();
         bazaarFlips.clear();
+        lootedChests.clear();
+        trackedCommissions.clear();
+        hotmTargetBlock = null;
+        hotmSeekBlock = null;
+        hotmTargetChest = null;
+        hotmTargetMob = null;
     }
 
     // =========================================================================
@@ -379,6 +536,11 @@ public class FakepixelSuite {
     public void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         if (mc.thePlayer == null || mc.theWorld == null) return;
+
+        // One-shot /fpmod hotm upgrade when HOTM automation is OFF
+        if (oneShotHotmUpgrade && !config.hotmEnabled) {
+            tickOneShotHotmUpgrade();
+        }
 
         // AutoBazaarCrafter Loop
         if (config.abcEnabled) {
@@ -414,6 +576,31 @@ public class FakepixelSuite {
         // Module 6: Auto HOTM & Commission Bot
         if (config.hotmEnabled) {
             tickAutoHOTM();
+        }
+    }
+
+    private void tickOneShotHotmUpgrade() {
+        oneShotUpgradeTicks++;
+        if (oneShotUpgradeTicks > 160) {
+            oneShotHotmUpgrade = false;
+            hotmGuiClicks = 0;
+            if (mc.currentScreen instanceof GuiChest) {
+                mc.thePlayer.closeScreen();
+            }
+            return;
+        }
+        if (oneShotUpgradeCooldown > 0) {
+            oneShotUpgradeCooldown--;
+            return;
+        }
+        if (mc.currentScreen instanceof GuiChest) {
+            boolean done = handleHotmTreeGui((GuiChest) mc.currentScreen);
+            if (done) {
+                oneShotHotmUpgrade = false;
+                hotmGuiClicks = 0;
+            } else {
+                oneShotUpgradeCooldown = 12;
+            }
         }
     }
 
@@ -465,6 +652,9 @@ public class FakepixelSuite {
                     transitionAbcState(AbcState.BUY_MATERIAL, delay + 12);
                 } else if (mc.currentScreen instanceof GuiChest) {
                     transitionAbcState(AbcState.BUY_MATERIAL, delay);
+                } else {
+                    mc.thePlayer.closeScreen();
+                    abcTickCooldown = delay;
                 }
                 break;
 
@@ -489,13 +679,11 @@ public class FakepixelSuite {
 
                 String buyTitle = getChestTitle(buyGui).toLowerCase(Locale.ROOT);
 
-                // 1. Confirmation screen if present
                 if (clickSlotMatching(buyGui, "click to confirm", false)) {
                     abcStateTicks = 0;
                     abcTickCooldown = delay + 4;
                     return;
                 }
-                // 2. Bulk buy buttons on Instant Buy screen
                 if (clickSlotMatching(buyGui, "fill my inventory", false)) {
                     abcStateTicks = 0;
                     abcConsecutiveTimeouts = 0;
@@ -511,38 +699,36 @@ public class FakepixelSuite {
                         return;
                     }
                 }
-                // 3. Product screen -> click Buy Instantly
                 if (clickSlotMatching(buyGui, "buy instantly", false)) {
                     abcStateTicks = 0;
                     abcTickCooldown = delay + 4;
                     return;
                 }
-                // 4. Exact target buy item (e.g., Enchanted Blaze Powder)
                 if (clickSlotMatching(buyGui, config.abcBuyItem, true)) {
                     abcStateTicks = 0;
                     abcTickCooldown = delay + 4;
                     return;
                 }
-                // 5. Base product group fallback (e.g., "Blaze Rod" group on Combat tab)
                 String baseKey = extractBaseItemKeyword(config.abcBuyItem);
                 if (!baseKey.isEmpty() && clickSlotMatching(buyGui, baseKey, true)) {
                     abcStateTicks = 0;
                     abcTickCooldown = delay + 4;
                     return;
                 }
-                // 6. Fakepixel fallback: cycle Bazaar sidebar tabs (Combat, Mining, Farming, Woods, Oddities)
                 if (buyTitle.contains("bazaar") && abcCategoryIndex < BAZAAR_CATEGORY_SLOTS.length) {
                     int tabSlot = BAZAAR_CATEGORY_SLOTS[abcCategoryIndex++];
-                    ContainerChest c = (ContainerChest) buyGui.inventorySlots;
-                    if (tabSlot < c.getLowerChestInventory().getSizeInventory()
-                            && c.getLowerChestInventory().getStackInSlot(tabSlot) != null) {
-                        mc.playerController.windowClick(c.windowId, tabSlot, 0, 0, mc.thePlayer);
-                        abcStateTicks = 0;
-                        abcTickCooldown = delay + 6;
-                        return;
+                    ContainerChest c = getChestContainer(buyGui);
+                    if (c != null) {
+                        IInventory inv = c.getLowerChestInventory();
+                        if (inv != null && tabSlot >= 0 && tabSlot < inv.getSizeInventory()
+                                && inv.getStackInSlot(tabSlot) != null) {
+                            mc.playerController.windowClick(c.windowId, tabSlot, 0, 0, mc.thePlayer);
+                            abcStateTicks = 0;
+                            abcTickCooldown = delay + 6;
+                            return;
+                        }
                     }
                 }
-                // Wait a bit before retrying
                 abcTickCooldown = delay;
                 break;
 
@@ -576,7 +762,6 @@ public class FakepixelSuite {
                     abcTickCooldown = delay;
                     return;
                 }
-                // Allow a few ticks for quick-craft slots to refresh before finishing
                 abcEmptyRetries++;
                 if (abcEmptyRetries < 3) {
                     abcTickCooldown = 4;
@@ -658,8 +843,10 @@ public class FakepixelSuite {
     }
 
     private boolean hasLoadedItems(GuiChest gui) {
-        ContainerChest container = (ContainerChest) gui.inventorySlots;
+        ContainerChest container = getChestContainer(gui);
+        if (container == null) return false;
         IInventory inv = container.getLowerChestInventory();
+        if (inv == null) return false;
         for (int i = 0; i < inv.getSizeInventory(); i++) {
             if (inv.getStackInSlot(i) != null) return true;
         }
@@ -668,8 +855,10 @@ public class FakepixelSuite {
 
     private boolean clickSlotMatching(GuiChest gui, String keyword, boolean skipBazaarSidebar) {
         if (keyword == null || keyword.trim().isEmpty()) return false;
-        ContainerChest container = (ContainerChest) gui.inventorySlots;
+        ContainerChest container = getChestContainer(gui);
+        if (container == null) return false;
         IInventory inv = container.getLowerChestInventory();
+        if (inv == null) return false;
         String lowerKey = keyword.toLowerCase(Locale.ROOT).trim();
         Item glassPane = Item.getItemFromBlock(Blocks.stained_glass_pane);
 
@@ -703,7 +892,7 @@ public class FakepixelSuite {
     }
 
     private int countItemInInventory(String keyword) {
-        if (mc.thePlayer == null || keyword == null || keyword.trim().isEmpty()) return 0;
+        if (mc.thePlayer == null || mc.thePlayer.inventory == null || keyword == null || keyword.trim().isEmpty()) return 0;
         String lower = keyword.toLowerCase(Locale.ROOT).trim();
         int total = 0;
         for (ItemStack stack : mc.thePlayer.inventory.mainInventory) {
@@ -719,17 +908,21 @@ public class FakepixelSuite {
     // MODULE 1 & 2: CHEST GUI SCANNER & GREEN BORDER HIGHLIGHTER
     // =========================================================================
     private void scanOpenChestGui(GuiChest gui) {
-        ContainerChest container = (ContainerChest) gui.inventorySlots;
+        ContainerChest container = getChestContainer(gui);
+        if (container == null) return;
         IInventory inv = container.getLowerChestInventory();
-        String title = strip(inv.getDisplayName().getUnformattedText()).toLowerCase(Locale.ROOT);
+        if (inv == null) return;
+        String title = getChestTitle(gui).toLowerCase(Locale.ROOT);
 
         if (config.bazaarEnabled && title.contains("bazaar")) {
             profitableBazaarSlots.clear();
-            for (int i = 0; i < inv.getSizeInventory(); i++) {
+            int limit = Math.min(inv.getSizeInventory(), container.inventorySlots.size());
+            for (int i = 0; i < limit; i++) {
                 Slot slot = container.getSlot(i);
                 if (slot != null && slot.getHasStack()) {
                     ItemStack stack = slot.getStack();
-                    List<String> lore = stack.getTooltip(mc.thePlayer, false);
+                    if (stack == null) continue;
+                    List<String> lore = safeGetTooltip(stack);
                     parseBazaarItem(stack.getDisplayName(), lore);
                     String cleanName = strip(stack.getDisplayName()).trim();
                     BazaarFlip flip = bazaarFlips.get(cleanName);
@@ -756,6 +949,7 @@ public class FakepixelSuite {
     }
 
     private void parseBazaarItem(String rawName, List<String> lore) {
+        if (lore == null) return;
         String name = strip(rawName).trim();
         if (name.isEmpty()) return;
 
@@ -764,6 +958,7 @@ public class FakepixelSuite {
         double volume = 0;
 
         for (String line : lore) {
+            if (line == null) continue;
             String clean = strip(line).toLowerCase(Locale.ROOT);
             if (clean.contains("buy price:") || clean.contains("buy order:")) {
                 buyPrice = extractAfterColon(clean);
@@ -792,36 +987,39 @@ public class FakepixelSuite {
     public void onDrawScreenPost(GuiScreenEvent.DrawScreenEvent.Post event) {
         if (event.gui instanceof GuiChest) {
             GuiChest gui = (GuiChest) event.gui;
-            ContainerChest container = (ContainerChest) gui.inventorySlots;
-            IInventory inv = container.getLowerChestInventory();
-            int rows = inv.getSizeInventory() / 9;
-            int guiLeft = (gui.width - 176) / 2;
-            int guiTop = (gui.height - (114 + rows * 18)) / 2;
+            ContainerChest container = getChestContainer(gui);
+            if (container != null) {
+                IInventory inv = container.getLowerChestInventory();
+                if (inv != null) {
+                    int rows = inv.getSizeInventory() / 9;
+                    int guiLeft = (gui.width - 176) / 2;
+                    int guiTop = (gui.height - (114 + rows * 18)) / 2;
 
-            if (config.bazaarEnabled && !profitableBazaarSlots.isEmpty()) {
-                for (Integer idx : profitableBazaarSlots) {
-                    if (idx < container.inventorySlots.size()) {
-                        Slot slot = container.getSlot(idx);
-                        if (slot != null) {
-                            drawSlotBorder(guiLeft + slot.xDisplayPosition, guiTop + slot.yDisplayPosition, 0xCC00FF00);
+                    if (config.bazaarEnabled && !profitableBazaarSlots.isEmpty()) {
+                        for (Integer idx : profitableBazaarSlots) {
+                            if (idx != null && idx >= 0 && idx < container.inventorySlots.size()) {
+                                Slot slot = container.getSlot(idx);
+                                if (slot != null) {
+                                    drawSlotBorder(guiLeft + slot.xDisplayPosition, guiTop + slot.yDisplayPosition, 0xCC00FF00);
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            if (config.ahSniperEnabled && !snipeSlots.isEmpty()) {
-                for (Integer idx : snipeSlots) {
-                    if (idx < container.inventorySlots.size()) {
-                        Slot slot = container.getSlot(idx);
-                        if (slot != null) {
-                            drawSlotBorder(guiLeft + slot.xDisplayPosition, guiTop + slot.yDisplayPosition, 0xCC00FF88);
+                    if (config.ahSniperEnabled && !snipeSlots.isEmpty()) {
+                        for (Integer idx : snipeSlots) {
+                            if (idx != null && idx >= 0 && idx < container.inventorySlots.size()) {
+                                Slot slot = container.getSlot(idx);
+                                if (slot != null) {
+                                    drawSlotBorder(guiLeft + slot.xDisplayPosition, guiTop + slot.yDisplayPosition, 0xCC00FF88);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Only allow HUD dragging while Chat is open so clicks in Bazaar/AH never move the HUD
         if (config.hudVisible && event.gui instanceof GuiChat) {
             if (Mouse.isButtonDown(0)) {
                 int mx = event.mouseX;
@@ -832,8 +1030,8 @@ public class FakepixelSuite {
                     dragOffsetX = mx - config.hudX;
                     dragOffsetY = my - config.hudY;
                 } else if (draggingHud) {
-                    config.hudX = Math.max(4, Math.min(event.gui.width - 80, mx - dragOffsetX));
-                    config.hudY = Math.max(4, Math.min(event.gui.height - 30, my - dragOffsetY));
+                    config.hudX = Math.max(4, Math.min(Math.max(4, event.gui.width - 80), mx - dragOffsetX));
+                    config.hudY = Math.max(4, Math.min(Math.max(4, event.gui.height - 30), my - dragOffsetY));
                 }
             } else if (draggingHud) {
                 draggingHud = false;
@@ -850,12 +1048,14 @@ public class FakepixelSuite {
         ahPriceCache.clear();
         if (alertedAuctions.size() > 500) alertedAuctions.clear();
 
+        int limit = Math.min(inv.getSizeInventory(), container.inventorySlots.size());
         for (int pass = 0; pass < 2; pass++) {
-            for (int i = 0; i < inv.getSizeInventory(); i++) {
+            for (int i = 0; i < limit; i++) {
                 Slot slot = container.getSlot(i);
                 if (slot == null || !slot.getHasStack()) continue;
                 ItemStack stack = slot.getStack();
-                List<String> lore = stack.getTooltip(mc.thePlayer, false);
+                if (stack == null) continue;
+                List<String> lore = safeGetTooltip(stack);
 
                 double binPrice = -1;
                 for (String line : lore) {
@@ -893,7 +1093,7 @@ public class FakepixelSuite {
                                     EnumChatFormatting.GREEN + "[AH SNIPE] " + EnumChatFormatting.YELLOW + strip(stack.getDisplayName())
                                             + EnumChatFormatting.WHITE + " | BIN: " + formatCoins(binPrice)
                                             + " | 2nd LBIN: " + formatCoins(secondLowest)
-                                            + EnumChatFormatting.AQUA + String.format(" (%.1f%% margin)", discountPct)
+                                            + EnumChatFormatting.AQUA + String.format(Locale.US, " (%.1f%% margin)", discountPct)
                             );
                             ChatStyle style = new ChatStyle();
                             style.setChatClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/ah"));
@@ -912,7 +1112,7 @@ public class FakepixelSuite {
     }
 
     private String detectRarity(List<String> lore) {
-        // Scan bottom-up so the SkyBlock rarity footer line takes priority over lore text
+        if (lore == null) return "COMMON";
         for (int i = lore.size() - 1; i >= 0; i--) {
             String clean = strip(lore.get(i)).trim();
             if (clean.isEmpty()) continue;
@@ -1033,10 +1233,13 @@ public class FakepixelSuite {
             }
         }
 
-        if (config.miningAutoMine) {
+        // Do not fight HOTM or Farming macro over keyBindAttack
+        if (config.miningAutoMine && !config.hotmEnabled && !config.farmingEnabled) {
             boolean shouldMine = false;
             if (mc.currentScreen == null && mc.objectMouseOver != null
-                    && mc.objectMouseOver.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK) {
+                    && mc.objectMouseOver.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK
+                    && mc.objectMouseOver.getBlockPos() != null
+                    && mc.theWorld.isBlockLoaded(mc.objectMouseOver.getBlockPos())) {
                 IBlockState looked = mc.theWorld.getBlockState(mc.objectMouseOver.getBlockPos());
                 shouldMine = isTargetMiningBlock(looked, "ALL");
             }
@@ -1051,26 +1254,59 @@ public class FakepixelSuite {
     }
 
     private boolean isTargetMiningBlock(IBlockState state, String filter) {
+        if (state == null) return false;
         Block b = state.getBlock();
+        int meta = b.getMetaFromState(state);
         boolean isGemstone = (b == Blocks.stained_glass || b == Blocks.stained_glass_pane);
-        boolean isMithril = (b == Blocks.prismarine || b == Blocks.wool || b == Blocks.stained_hardened_clay);
+        // Restrict Mithril strictly to Dwarven Mines blocks (Prismarine, Light Blue/Gray Wool, Cyan Stained Clay)
+        boolean isMithril = (b == Blocks.prismarine)
+                || (b == Blocks.wool && (meta == 3 || meta == 7))
+                || (b == Blocks.stained_hardened_clay && meta == 9);
         boolean isTitanium = (b == Blocks.stone && state.getValue(BlockStone.VARIANT) == BlockStone.EnumType.DIORITE_SMOOTH);
+        boolean isHardStone = (b == Blocks.stone && state.getValue(BlockStone.VARIANT) == BlockStone.EnumType.STONE);
 
         if ("GEMSTONE".equals(filter)) return isGemstone;
         if ("MITHRIL".equals(filter)) return isMithril;
         if ("TITANIUM".equals(filter)) return isTitanium;
+        if ("HARD_STONE".equals(filter)) return isHardStone;
         return isGemstone || isMithril || isTitanium;
     }
 
+    private double getMithrilWeight(IBlockState state) {
+        if (state == null) return 0.0;
+        Block b = state.getBlock();
+        if (b == Blocks.stone && state.getValue(BlockStone.VARIANT) == BlockStone.EnumType.DIORITE_SMOOTH) {
+            return -10.0; // Titanium always highest priority
+        }
+        int meta = b.getMetaFromState(state);
+        boolean isLightBlueWool = (b == Blocks.wool && meta == 3);
+        boolean isPrismarine = (b == Blocks.prismarine);
+        boolean isFastMithril = (b == Blocks.wool && meta == 7) || (b == Blocks.stained_hardened_clay && meta == 9);
+
+        String mode = config.hotmMithrilMode == null ? "fast" : config.hotmMithrilMode.toLowerCase(Locale.ROOT);
+        if ("xp".equals(mode)) {
+            if (isLightBlueWool) return -3.0;
+            if (isPrismarine) return -1.5;
+            if (isFastMithril) return 0.5;
+        } else if ("fast".equals(mode)) {
+            if (isFastMithril) return -2.5;
+            if (isPrismarine) return -1.0;
+            if (isLightBlueWool) return 1.5;
+        } else {
+            if (isLightBlueWool) return -1.2;
+            if (isPrismarine) return -0.6;
+        }
+        return 0.0;
+    }
+
     // =========================================================================
-    // CHAT EVENTS (SIGN SPAM FILTER + PROFIT TRACKER + AUTO HOTM)
+    // CHAT EVENTS (SIGN SPAM FILTER + PROFIT TRACKER + AUTO HOTM + EVENTS)
     // =========================================================================
     @SubscribeEvent
     public void onChatReceived(ClientChatReceivedEvent event) {
         if (event.message == null) return;
         String clean = strip(event.message.getUnformattedText()).toLowerCase(Locale.ROOT);
 
-        // Hide vanilla 1.8.9 lobby sign spam
         if (config.hideSignSpam && clean.startsWith("unable to locate sign at")) {
             event.setCanceled(true);
             return;
@@ -1090,11 +1326,88 @@ public class FakepixelSuite {
             }
         }
 
+        // Dwarven Events & Powder Tracking (active whenever HOTM or Mining is ON)
+        if (config.hotmEnabled || config.miningEnabled) {
+            if (clean.contains("2x powder") && (clean.contains("started") || clean.contains("event"))) {
+                activeDwarvenEvent = "2x Powder";
+                dwarvenEventExpireMs = System.currentTimeMillis() + 900000L;
+                sendMsg(EnumChatFormatting.AQUA + "[HOTM Event] 2x Powder is ACTIVE!");
+            } else if (clean.contains("gone with the wind") && (clean.contains("started") || clean.contains("wind"))) {
+                activeDwarvenEvent = "Gone with the Wind";
+                dwarvenEventExpireMs = System.currentTimeMillis() + 900000L;
+            } else if (clean.contains("goblin raid") && clean.contains("started")) {
+                activeDwarvenEvent = "Goblin Raid";
+                dwarvenEventExpireMs = System.currentTimeMillis() + 300000L;
+            } else if (clean.contains("raffle") && clean.contains("started")) {
+                activeDwarvenEvent = "Raffle";
+                dwarvenEventExpireMs = System.currentTimeMillis() + 300000L;
+            } else if (clean.contains("event has ended") || clean.contains("2x powder has ended")) {
+                activeDwarvenEvent = "";
+                dwarvenEventExpireMs = 0L;
+            }
+
+            if (clean.contains("powder") && !clean.contains("2x powder")) {
+                Matcher pm = POWDER_PATTERN.matcher(clean);
+                if (pm.find()) {
+                    try {
+                        long amt = Long.parseLong(pm.group(1).replace(",", ""));
+                        if (amt > 0 && amt < 500000L) hotmSessionPowder += amt;
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+
+            // Pickaxe ability ready/used listeners
+            if (clean.contains("is now available!")
+                    && (clean.contains("mining speed") || clean.contains("pickobulus")
+                    || clean.contains("vein seeker") || clean.contains("maniac miner")
+                    || clean.contains("sheer force") || clean.contains("gemstone infusion"))) {
+                pickaxeAbilityReady = true;
+            } else if (clean.contains("used your")
+                    && (clean.contains("mining speed") || clean.contains("pickobulus")
+                    || clean.contains("vein seeker") || clean.contains("maniac miner")
+                    || clean.contains("sheer force") || clean.contains("gemstone infusion"))) {
+                pickaxeAbilityReady = false;
+                lastPickaxeAbilityMs = System.currentTimeMillis();
+            }
+        }
+
         if (!config.hotmEnabled) return;
 
+        // Treasure chest uncovered during Powder Grinding
+        if (config.hotmPowderGrindMode && clean.contains("you uncovered a treasure chest")) {
+            BlockPos chest = findNearestTreasureChest(8);
+            if (chest != null) {
+                hotmTargetChest = chest;
+                hotmChestTicks = 0;
+                hotmState = HotmState.LOOT_CHEST;
+                releaseMovementKeys();
+                sendMsg(EnumChatFormatting.GOLD + "[PowderGrind] Treasure chest detected! Looting...");
+                return;
+            }
+        } else if (hotmState == HotmState.LOOT_CHEST
+                && (clean.contains("successfully picked the lock") || clean.contains("you have already looted")
+                || clean.contains("chest disappeared"))) {
+            if (hotmTargetChest != null) addLootedChest(hotmTargetChest);
+            hotmTargetChest = null;
+            releaseMovementKeys();
+            hotmState = HotmState.POWDER_GRIND;
+            return;
+        }
+
+        // Commission completion & HOTM level up
         if (clean.contains("commission complete") || (clean.contains("completed your") && clean.contains("commission"))) {
-            sendMsg(EnumChatFormatting.GREEN + "[AutoHOTM] Commission complete detected! Claiming...");
+            hotmCommsCompleted++;
+            hotmCommsSinceUpgrade++;
+            sendMsg(EnumChatFormatting.GREEN + "[AutoHOTM] Commission #" + hotmCommsCompleted + " complete! Claiming...");
+            if (config.hotmAutoSpendPowder && hotmCommsSinceUpgrade >= Math.max(1, config.hotmUpgradeEveryNComms)) {
+                pendingHotmUpgrade = true;
+                hotmCommsSinceUpgrade = 0;
+            }
             hotmState = HotmState.CLAIM_COMMISSION;
+            hotmGuiClicks = 0;
+            hotmGuiWaitTicks = 0;
+            hotmTargetBlock = null;
+            hotmSeekBlock = null;
             releaseMovementKeys();
         } else if (clean.contains("heart of the mountain") && (clean.contains("tier") || clean.contains("level up"))) {
             sendMsg(EnumChatFormatting.LIGHT_PURPLE + "[AutoHOTM] HOTM Level-Up detected! Scheduling /hotm unlock...");
@@ -1105,21 +1418,56 @@ public class FakepixelSuite {
     }
 
     // =========================================================================
-    // MODULE 6: AUTO HOTM & COMMISSION BOT
+    // MODULE 6: AUTO HOTM & COMMISSION BOT (HARDENED STATE MACHINE)
     // =========================================================================
     private void tickAutoHOTM() {
+        if (hotmStartTimeMs == 0L) hotmStartTimeMs = System.currentTimeMillis();
+
+        if (dwarvenEventExpireMs > 0L && System.currentTimeMillis() > dwarvenEventExpireMs) {
+            activeDwarvenEvent = "";
+            dwarvenEventExpireMs = 0L;
+        }
+
+        // Periodically refresh live commission progress from Tab/Scoreboard (every 20 ticks)
+        if (!config.hotmPowderGrindMode
+                && (hotmState == HotmState.EXECUTE_MINING || hotmState == HotmState.EXECUTE_COMBAT
+                || hotmState == HotmState.SEEK_VEIN || hotmState == HotmState.NAVIGATE_ZONE)) {
+            hotmHudRefreshTicks++;
+            if (hotmHudRefreshTicks >= 20) {
+                hotmHudRefreshTicks = 0;
+                refreshActiveCommissionProgress();
+            }
+        }
+
         if (hotmTickCooldown > 0) {
             hotmTickCooldown--;
             return;
         }
 
-        if (mc.thePlayer.inventory.getFirstEmptyStack() == -1 && hotmState != HotmState.CLAIM_COMMISSION) {
-            emergencyStopAll("AutoHOTM paused (inventory full).");
-            return;
+        // Smart Full-Inventory Handling
+        if (mc.thePlayer.inventory.getFirstEmptyStack() == -1
+                && hotmState != HotmState.CLAIM_COMMISSION
+                && hotmState != HotmState.NAVIGATE_EMISSARY
+                && hotmState != HotmState.UNLOCK_HOTM_TREE) {
+            if (config.hotmDropJunk && mc.currentScreen == null && dropOneJunkStack()) {
+                hotmTickCooldown = 4;
+                return;
+            }
+            if (!config.hotmIgnoreFullInv) {
+                emergencyStopAll("AutoHOTM paused (inventory full). Use /fpmod hotm ignorefull on or dropjunk on.");
+                return;
+            }
         }
 
-        if (pendingHotmUpgrade && mc.currentScreen == null) {
+        // Scheduled /hotm unlock or powder spending
+        if (pendingHotmUpgrade && mc.currentScreen == null
+                && hotmState != HotmState.CLAIM_COMMISSION
+                && hotmState != HotmState.NAVIGATE_EMISSARY
+                && hotmState != HotmState.UNLOCK_HOTM_TREE) {
             hotmState = HotmState.UNLOCK_HOTM_TREE;
+            hotmGuiClicks = 0;
+            hotmGuiWaitTicks = 0;
+            releaseMovementKeys();
             mc.thePlayer.sendChatMessage("/hotm");
             pendingHotmUpgrade = false;
             hotmTickCooldown = 25;
@@ -1128,103 +1476,62 @@ public class FakepixelSuite {
 
         switch (hotmState) {
             case SCAN_COMMISSIONS:
-                if (mc.currentScreen instanceof GuiChest) {
-                    parseCommissionFromGui((GuiChest) mc.currentScreen);
-                    if (!activeCommType.isEmpty()) {
-                        mc.thePlayer.closeScreen();
-                        hotmState = HotmState.NAVIGATE_ZONE;
-                        hotmTickCooldown = 10;
-                        return;
-                    }
-                }
-                parseActiveCommission();
-                if (activeCommType.isEmpty()) {
-                    if (!useRoyalPigeon()) {
-                        emergencyStopAll("AutoHOTM paused (no active commission detected and no Royal Pigeon in hotbar).");
-                        return;
-                    }
-                    hotmTickCooldown = 30;
-                } else {
-                    hotmState = HotmState.NAVIGATE_ZONE;
-                }
+                handleScanCommissionsState();
                 break;
 
             case NAVIGATE_ZONE:
-                Waypoint zoneWp = config.zoneWaypoints.get(activeCommZone);
-                if (zoneWp != null) {
-                    double dist = mc.thePlayer.getDistance(zoneWp.x, zoneWp.y, zoneWp.z);
-                    if (dist > 6.0) {
-                        smoothLookAt(zoneWp.x + 0.5, zoneWp.y + 1.0, zoneWp.z + 0.5);
-                        KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), true);
-                        return;
-                    }
-                    KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), false);
-                }
-                if ("GOBLIN".equals(activeCommType) || "ICE_WALKER".equals(activeCommType) || "AUTOMATON".equals(activeCommType)) {
-                    hotmState = HotmState.EXECUTE_COMBAT;
-                } else {
-                    hotmState = HotmState.EXECUTE_MINING;
-                }
+                handleNavigateZoneState();
+                break;
+
+            case SEEK_VEIN:
+                handleSeekVeinState();
                 break;
 
             case EXECUTE_MINING:
-                if (mc.currentScreen != null) {
-                    releaseMovementKeys();
-                    return;
-                }
-                if (hotmTargetBlock == null
-                        || !isTargetMiningBlock(mc.theWorld.getBlockState(hotmTargetBlock), activeCommType)
-                        || !isBlockExposed(hotmTargetBlock)
-                        || mc.thePlayer.getDistanceSq(hotmTargetBlock) > 20.0) {
-                    hotmTargetBlock = findNearestMiningBlock(activeCommType, 4);
-                }
-                if (hotmTargetBlock != null) {
-                    smoothLookAt(hotmTargetBlock.getX() + 0.5, hotmTargetBlock.getY() + 0.5, hotmTargetBlock.getZ() + 0.5);
-                    KeyBinding.setKeyBindState(mc.gameSettings.keyBindAttack.getKeyCode(), true);
-                } else {
-                    KeyBinding.setKeyBindState(mc.gameSettings.keyBindAttack.getKeyCode(), false);
-                }
+                handleExecuteMiningState();
                 break;
 
             case EXECUTE_COMBAT:
-                if (mc.currentScreen != null) {
-                    releaseMovementKeys();
-                    return;
-                }
-                hotmTargetMob = findNearestTargetMob(activeCommType, 16.0);
-                if (hotmTargetMob != null && hotmTargetMob.isEntityAlive()) {
-                    smoothLookAt(hotmTargetMob.posX, hotmTargetMob.posY + hotmTargetMob.getEyeHeight() * 0.6, hotmTargetMob.posZ);
-                    double dist = mc.thePlayer.getDistanceToEntity(hotmTargetMob);
-                    KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), dist > 3.2);
-                    if (dist <= 3.8) {
-                        mc.thePlayer.swingItem();
-                        mc.playerController.attackEntity(mc.thePlayer, hotmTargetMob);
-                        hotmTickCooldown = 4;
-                    }
-                } else {
-                    KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), false);
-                }
+                handleExecuteCombatState();
+                break;
+
+            case POWDER_GRIND:
+                handlePowderGrindState();
+                break;
+
+            case LOOT_CHEST:
+                handleLootChestState();
                 break;
 
             case CLAIM_COMMISSION:
-                if (mc.currentScreen instanceof GuiChest) {
-                    handleCommissionGui((GuiChest) mc.currentScreen);
-                    hotmTickCooldown = 15;
-                } else {
-                    if (!useRoyalPigeon()) {
-                        emergencyStopAll("AutoHOTM paused (put Royal Pigeon in hotbar 1-9 to auto-claim).");
-                        return;
-                    }
-                    hotmTickCooldown = 25;
-                }
+                handleClaimCommissionState();
+                break;
+
+            case NAVIGATE_EMISSARY:
+                handleNavigateEmissaryState();
                 break;
 
             case UNLOCK_HOTM_TREE:
-                if (mc.currentScreen instanceof GuiChest) {
-                    handleHotmTreeGui((GuiChest) mc.currentScreen);
-                    hotmTickCooldown = 15;
-                } else {
-                    hotmState = HotmState.SCAN_COMMISSIONS;
+                hotmGuiWaitTicks++;
+                if (hotmGuiWaitTicks > 120) {
+                    if (mc.currentScreen instanceof GuiChest) mc.thePlayer.closeScreen();
+                    hotmGuiClicks = 0;
+                    hotmGuiWaitTicks = 0;
+                    hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.SCAN_COMMISSIONS;
+                } else if (mc.currentScreen instanceof GuiChest) {
+                    boolean finished = handleHotmTreeGui((GuiChest) mc.currentScreen);
+                    if (finished) {
+                        hotmGuiClicks = 0;
+                        hotmGuiWaitTicks = 0;
+                        hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.SCAN_COMMISSIONS;
+                        hotmTickCooldown = 10;
+                    } else {
+                        hotmTickCooldown = 12;
+                    }
+                } else if (hotmGuiWaitTicks > 35) {
+                    hotmGuiClicks = 0;
+                    hotmGuiWaitTicks = 0;
+                    hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.SCAN_COMMISSIONS;
                 }
                 break;
 
@@ -1233,117 +1540,783 @@ public class FakepixelSuite {
         }
     }
 
-    private void parseCommissionFromGui(GuiChest gui) {
-        ContainerChest container = (ContainerChest) gui.inventorySlots;
-        IInventory inv = container.getLowerChestInventory();
-        for (int i = 0; i < inv.getSizeInventory(); i++) {
-            ItemStack stack = inv.getStackInSlot(i);
-            if (stack == null) continue;
-            List<String> lore = stack.getTooltip(mc.thePlayer, false);
-            for (String line : lore) {
-                extractCommissionLine(strip(line));
+    private void refreshActiveCommissionProgress() {
+        List<CommissionTask> fresh = new ArrayList<CommissionTask>();
+        parseActiveCommissionsFromHudInto(fresh);
+        if (fresh.isEmpty()) return;
+
+        trackedCommissions.clear();
+        trackedCommissions.addAll(fresh);
+
+        for (CommissionTask t : fresh) {
+            if (t.type.equals(activeCommType) && t.zone.equals(activeCommZone)) {
+                activeComm = t;
+                if (t.complete) {
+                    sendMsg(EnumChatFormatting.GREEN + "[AutoHOTM] Active commission reached 100%! Claiming...");
+                    hotmState = HotmState.CLAIM_COMMISSION;
+                    hotmGuiClicks = 0;
+                    hotmGuiWaitTicks = 0;
+                    hotmTargetBlock = null;
+                    hotmSeekBlock = null;
+                    releaseMovementKeys();
+                }
+                return;
             }
         }
     }
 
-    private void parseActiveCommission() {
-        if (mc.getNetHandler() != null) {
-            Collection<NetworkPlayerInfo> infos = mc.getNetHandler().getPlayerInfoMap();
-            for (NetworkPlayerInfo info : infos) {
-                if (info.getDisplayName() != null) {
-                    extractCommissionLine(strip(info.getDisplayName().getUnformattedText()));
+    private void handleScanCommissionsState() {
+        trackedCommissions.clear();
+        if (mc.currentScreen instanceof GuiChest) {
+            GuiChest openGui = (GuiChest) mc.currentScreen;
+            String title = getChestTitle(openGui).toLowerCase(Locale.ROOT);
+            if (title.contains("commission")) {
+                parseCommissionFromGui(openGui, trackedCommissions);
+            } else {
+                mc.thePlayer.closeScreen();
+                hotmTickCooldown = 6;
+                return;
+            }
+        }
+        parseActiveCommissionsFromHudInto(trackedCommissions);
+
+        // Check if any commission is already 100% / DONE -> claim immediately
+        for (CommissionTask task : trackedCommissions) {
+            if (task.complete) {
+                if (mc.currentScreen instanceof GuiChest
+                        && getChestTitle((GuiChest) mc.currentScreen).toLowerCase(Locale.ROOT).contains("commission")) {
+                    handleCommissionGui((GuiChest) mc.currentScreen);
+                } else {
+                    if (mc.currentScreen != null) mc.thePlayer.closeScreen();
+                    hotmGuiClicks = 0;
+                    hotmGuiWaitTicks = 0;
+                    hotmState = HotmState.CLAIM_COMMISSION;
+                }
+                hotmTickCooldown = 10;
+                return;
+            }
+        }
+
+        CommissionTask best = selectBestCommission();
+        if (best != null) {
+            activeComm = best;
+            activeCommType = best.type;
+            activeCommZone = best.zone;
+            activeRouteNodeIndex = 0;
+            hotmScanRetries = 0;
+            hotmStuckTicks = 0;
+            lastHotmX = mc.thePlayer.posX;
+            lastHotmZ = mc.thePlayer.posZ;
+            if (mc.currentScreen != null) mc.thePlayer.closeScreen();
+            sendMsg(EnumChatFormatting.AQUA + "[AutoHOTM] Target: " + activeCommType
+                    + (activeCommZone.isEmpty() ? "" : " @ " + activeCommZone)
+                    + String.format(Locale.US, " (%.0f%%)", best.progressPct));
+            hotmState = HotmState.NAVIGATE_ZONE;
+            hotmTickCooldown = 8;
+            return;
+        }
+
+        // If none detected yet, close any open GUI and open Royal Pigeon or walk to Emissary
+        if (mc.currentScreen != null) {
+            mc.thePlayer.closeScreen();
+            hotmTickCooldown = 6;
+            return;
+        }
+
+        hotmScanRetries++;
+        if (hotmScanRetries <= 2 && useRoyalPigeon()) {
+            hotmTickCooldown = 25;
+        } else if (config.hotmEmissaryFallback) {
+            hotmScanRetries = 0;
+            hotmStuckTicks = 0;
+            lastHotmX = mc.thePlayer.posX;
+            lastHotmZ = mc.thePlayer.posZ;
+            hotmState = HotmState.NAVIGATE_EMISSARY;
+            hotmTickCooldown = 10;
+        } else {
+            emergencyStopAll("AutoHOTM paused (no active commission detected and no Royal Pigeon in hotbar).");
+        }
+    }
+
+    private CommissionTask selectBestCommission() {
+        if (trackedCommissions.isEmpty()) return null;
+        CommissionTask best = null;
+        double bestScore = -1e9;
+        for (CommissionTask task : trackedCommissions) {
+            if (task == null || task.type == null || task.type.isEmpty()) continue;
+            double score = task.progressPct * 1.5; // Prefer nearly-completed commissions
+
+            // Mining commissions are generally faster/safer than combat commissions
+            if (!isCombatType(task.type)) score += 15.0;
+
+            // Bonus if already close to the commission's zone (or zone-agnostic)
+            if (task.zone == null || task.zone.isEmpty()) {
+                score += 20.0;
+            } else {
+                Waypoint wp = getFinalDestinationForZone(task.zone);
+                if (wp != null) {
+                    double dist = mc.thePlayer.getDistance(wp.x + 0.5, wp.y, wp.z + 0.5);
+                    if (dist < 25.0) score += 35.0;
+                    else score -= Math.min(30.0, dist * 0.15);
+                }
+            }
+
+            if (score > bestScore) {
+                bestScore = score;
+                best = task;
+            }
+        }
+        return best;
+    }
+
+    private Waypoint getFinalDestinationForZone(String zone) {
+        if (zone == null || zone.isEmpty()) return null;
+        List<Waypoint> route = config.zoneRoutes.get(zone);
+        if (route != null && !route.isEmpty()) {
+            return route.get(route.size() - 1);
+        }
+        return config.zoneWaypoints.get(zone);
+    }
+
+    private void handleNavigateZoneState() {
+        if (mc.currentScreen != null) {
+            releaseMovementKeys();
+            return;
+        }
+
+        Waypoint targetWp = null;
+        List<Waypoint> route = config.zoneRoutes.get(activeCommZone);
+        if (route != null && !route.isEmpty()) {
+            if (activeRouteNodeIndex >= 0 && activeRouteNodeIndex < route.size()) {
+                targetWp = route.get(activeRouteNodeIndex);
+            }
+        } else if (!activeCommZone.isEmpty()) {
+            targetWp = config.zoneWaypoints.get(activeCommZone);
+        }
+
+        if (targetWp == null) {
+            releaseMovementKeys();
+            enterCommissionTaskState();
+            return;
+        }
+
+        double dist = mc.thePlayer.getDistance(targetWp.x + 0.5, targetWp.y, targetWp.z + 0.5);
+        double arrivalDist = (route != null && activeRouteNodeIndex < route.size() - 1) ? 3.5 : 5.5;
+        if (dist <= arrivalDist) {
+            if (route != null && activeRouteNodeIndex + 1 < route.size()) {
+                activeRouteNodeIndex++;
+                hotmStuckTicks = 0;
+                lastHotmX = mc.thePlayer.posX;
+                lastHotmZ = mc.thePlayer.posZ;
+                return;
+            }
+            releaseMovementKeys();
+            hotmStuckTicks = 0;
+            enterCommissionTaskState();
+            return;
+        }
+
+        smoothLookAt(targetWp.x + 0.5, targetWp.y + 1.2, targetWp.z + 0.5);
+        if (!isSafeAhead()) {
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), false);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindSneak.getKeyCode(), true);
+            hotmStuckTicks += 3;
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), (hotmStuckTicks / 20) % 2 == 0);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), (hotmStuckTicks / 20) % 2 == 1);
+        } else {
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindSneak.getKeyCode(), false);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), true);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), mc.thePlayer.isCollidedHorizontally);
+        }
+
+        double moved = Math.hypot(mc.thePlayer.posX - lastHotmX, mc.thePlayer.posZ - lastHotmZ);
+        lastHotmX = mc.thePlayer.posX;
+        lastHotmZ = mc.thePlayer.posZ;
+        if (moved < 0.03) {
+            hotmStuckTicks++;
+            if (hotmStuckTicks > 35) {
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), true);
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), (hotmStuckTicks / 15) % 2 == 0);
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), (hotmStuckTicks / 15) % 2 == 1);
+            }
+            if (hotmStuckTicks > 110) {
+                releaseMovementKeys();
+                hotmStuckTicks = 0;
+                if (config.hotmAutoWarp && System.currentTimeMillis() - lastWarpMs > 20000L) {
+                    lastWarpMs = System.currentTimeMillis();
+                    activeRouteNodeIndex = 0;
+                    sendMsg(EnumChatFormatting.YELLOW + "[AutoHOTM] Stuck navigating - using /warp forge to reset path.");
+                    mc.thePlayer.sendChatMessage("/warp forge");
+                    hotmTickCooldown = 40;
+                } else {
+                    sendMsg(EnumChatFormatting.YELLOW + "[AutoHOTM] Stuck navigating to " + activeCommZone + " - starting task here.");
+                    enterCommissionTaskState();
+                }
+            }
+        } else {
+            hotmStuckTicks = 0;
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindLeft.getKeyCode(), false);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindRight.getKeyCode(), false);
+        }
+    }
+
+    private void handleSeekVeinState() {
+        if (mc.currentScreen != null) {
+            releaseMovementKeys();
+            return;
+        }
+        String targetFilter = config.hotmPowderGrindMode ? "HARD_STONE" : activeCommType;
+        BlockPos immediate = findBestMiningBlock(targetFilter, 4);
+        if (immediate == null && "TITANIUM".equals(targetFilter)) {
+            immediate = findBestMiningBlock("MITHRIL", 4);
+        }
+        if (immediate != null) {
+            releaseMovementKeys();
+            hotmTargetBlock = immediate;
+            hotmSeekBlock = null;
+            hotmStuckTicks = 0;
+            hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.EXECUTE_MINING;
+            return;
+        }
+
+        boolean invalidSeek = (hotmSeekBlock == null)
+                || !mc.theWorld.isBlockLoaded(hotmSeekBlock)
+                || (!isTargetMiningBlock(mc.theWorld.getBlockState(hotmSeekBlock), targetFilter)
+                && !("TITANIUM".equals(targetFilter) && isTargetMiningBlock(mc.theWorld.getBlockState(hotmSeekBlock), "MITHRIL")))
+                || !isBlockExposed(hotmSeekBlock)
+                || mc.thePlayer.getDistanceSq(hotmSeekBlock) > 400.0;
+
+        if (invalidSeek) {
+            hotmSeekBlock = findNearestExposedVein(targetFilter, 18);
+            if (hotmSeekBlock == null && "TITANIUM".equals(targetFilter)) {
+                hotmSeekBlock = findNearestExposedVein("MITHRIL", 18);
+            }
+        }
+
+        if (hotmSeekBlock == null) {
+            releaseMovementKeys();
+            hotmStuckTicks = 0;
+            if (!config.hotmPowderGrindMode && !activeCommZone.isEmpty() && getFinalDestinationForZone(activeCommZone) != null) {
+                activeRouteNodeIndex = 0;
+                lastHotmX = mc.thePlayer.posX;
+                lastHotmZ = mc.thePlayer.posZ;
+                hotmState = HotmState.NAVIGATE_ZONE;
+            } else {
+                hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.EXECUTE_MINING;
+            }
+            hotmTickCooldown = 15;
+            return;
+        }
+
+        smoothLookAt(hotmSeekBlock.getX() + 0.5, hotmSeekBlock.getY() + 0.5, hotmSeekBlock.getZ() + 0.5);
+        if (!isSafeAhead()) {
+            releaseMovementKeys();
+            hotmSeekBlock = null;
+            hotmTickCooldown = 10;
+            return;
+        }
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), true);
+        KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), mc.thePlayer.isCollidedHorizontally);
+
+        double moved = Math.hypot(mc.thePlayer.posX - lastHotmX, mc.thePlayer.posZ - lastHotmZ);
+        lastHotmX = mc.thePlayer.posX;
+        lastHotmZ = mc.thePlayer.posZ;
+        if (moved < 0.03) {
+            hotmStuckTicks++;
+            if (hotmStuckTicks > 45) {
+                releaseMovementKeys();
+                hotmSeekBlock = null;
+                hotmStuckTicks = 0;
+                hotmTickCooldown = 10;
+            }
+        } else {
+            hotmStuckTicks = 0;
+        }
+    }
+
+    private void handleExecuteMiningState() {
+        if (mc.currentScreen != null) {
+            releaseMovementKeys();
+            return;
+        }
+        equipBestMiningTool();
+        tryTriggerPickaxeAbility();
+
+        // Always prioritize Titanium if it spawns nearby during Mithril or Titanium commissions
+        if ("TITANIUM".equals(activeCommType) || "MITHRIL".equals(activeCommType)) {
+            BlockPos ti = findBestMiningBlock("TITANIUM", 5);
+            if (ti != null) {
+                hotmTargetBlock = ti;
+            }
+        }
+
+        boolean invalidTarget = (hotmTargetBlock == null)
+                || !mc.theWorld.isBlockLoaded(hotmTargetBlock)
+                || (!isTargetMiningBlock(mc.theWorld.getBlockState(hotmTargetBlock), activeCommType)
+                && !("TITANIUM".equals(activeCommType) && isTargetMiningBlock(mc.theWorld.getBlockState(hotmTargetBlock), "MITHRIL")))
+                || !hasLineOfSight(hotmTargetBlock)
+                || eyeDistanceSqToBlock(hotmTargetBlock) > 20.25
+                || hotmMiningTicks > 160;
+
+        if (invalidTarget) {
+            hotmMiningTicks = 0;
+            hotmTargetBlock = findBestMiningBlock(activeCommType, 5);
+            if (hotmTargetBlock == null && "TITANIUM".equals(activeCommType)) {
+                hotmTargetBlock = findBestMiningBlock("MITHRIL", 5);
+            }
+        }
+
+        if (hotmTargetBlock != null) {
+            hotmMiningTicks++;
+            smoothLookAt(hotmTargetBlock.getX() + 0.5, hotmTargetBlock.getY() + 0.5, hotmTargetBlock.getZ() + 0.5);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindAttack.getKeyCode(), true);
+        } else {
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindAttack.getKeyCode(), false);
+            BlockPos nextVein = findNearestExposedVein(activeCommType, 18);
+            if (nextVein == null && "TITANIUM".equals(activeCommType)) {
+                nextVein = findNearestExposedVein("MITHRIL", 18);
+            }
+            if (nextVein != null) {
+                hotmSeekBlock = nextVein;
+                hotmStuckTicks = 0;
+                lastHotmX = mc.thePlayer.posX;
+                lastHotmZ = mc.thePlayer.posZ;
+                hotmState = HotmState.SEEK_VEIN;
+            } else {
+                hotmTickCooldown = 10;
+            }
+        }
+    }
+
+    private void handleExecuteCombatState() {
+        if (mc.currentScreen != null) {
+            releaseMovementKeys();
+            return;
+        }
+        equipBestWeapon();
+        hotmTargetMob = findNearestTargetMob(activeCommType, 20.0);
+        if (hotmTargetMob != null && hotmTargetMob.isEntityAlive()) {
+            smoothLookAt(hotmTargetMob.posX, hotmTargetMob.posY + hotmTargetMob.getEyeHeight() * 0.6, hotmTargetMob.posZ);
+            double dist = mc.thePlayer.getDistanceToEntity(hotmTargetMob);
+            if (dist <= 3.8) {
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), false);
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), false);
+                mc.thePlayer.swingItem();
+                mc.playerController.attackEntity(mc.thePlayer, hotmTargetMob);
+                hotmTickCooldown = 4;
+            } else {
+                boolean shouldWalk = isSafeAhead();
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), shouldWalk);
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), shouldWalk && mc.thePlayer.isCollidedHorizontally);
+            }
+        } else {
+            releaseMovementKeys();
+        }
+    }
+
+    private void handlePowderGrindState() {
+        if (mc.currentScreen != null) {
+            releaseMovementKeys();
+            return;
+        }
+        BlockPos chest = findNearestTreasureChest(7);
+        if (chest != null) {
+            hotmTargetChest = chest;
+            hotmChestTicks = 0;
+            releaseMovementKeys();
+            hotmState = HotmState.LOOT_CHEST;
+            return;
+        }
+
+        equipBestMiningTool();
+        tryTriggerPickaxeAbility();
+
+        boolean invalidTarget = (hotmTargetBlock == null)
+                || !mc.theWorld.isBlockLoaded(hotmTargetBlock)
+                || !isTargetMiningBlock(mc.theWorld.getBlockState(hotmTargetBlock), "HARD_STONE")
+                || !hasLineOfSight(hotmTargetBlock)
+                || eyeDistanceSqToBlock(hotmTargetBlock) > 20.25
+                || hotmMiningTicks > 80;
+
+        if (invalidTarget) {
+            hotmMiningTicks = 0;
+            hotmTargetBlock = findBestMiningBlock("HARD_STONE", 5);
+        }
+
+        if (hotmTargetBlock != null) {
+            hotmMiningTicks++;
+            smoothLookAt(hotmTargetBlock.getX() + 0.5, hotmTargetBlock.getY() + 0.5, hotmTargetBlock.getZ() + 0.5);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindAttack.getKeyCode(), true);
+        } else {
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindAttack.getKeyCode(), false);
+            BlockPos nextVein = findNearestExposedVein("HARD_STONE", 16);
+            if (nextVein != null) {
+                hotmSeekBlock = nextVein;
+                hotmStuckTicks = 0;
+                lastHotmX = mc.thePlayer.posX;
+                lastHotmZ = mc.thePlayer.posZ;
+                hotmState = HotmState.SEEK_VEIN;
+            } else {
+                hotmTickCooldown = 6;
+            }
+        }
+    }
+
+    private void handleLootChestState() {
+        if (mc.currentScreen != null) {
+            releaseMovementKeys();
+            mc.thePlayer.closeScreen();
+            if (hotmTargetChest != null) addLootedChest(hotmTargetChest);
+            hotmTargetChest = null;
+            hotmState = HotmState.POWDER_GRIND;
+            hotmTickCooldown = 6;
+            return;
+        }
+
+        if (hotmTargetChest == null || !mc.theWorld.isBlockLoaded(hotmTargetChest)
+                || !(mc.theWorld.getTileEntity(hotmTargetChest) instanceof TileEntityChest)) {
+            if (hotmTargetChest != null) addLootedChest(hotmTargetChest);
+            hotmTargetChest = null;
+            releaseMovementKeys();
+            hotmState = HotmState.POWDER_GRIND;
+            return;
+        }
+
+        hotmChestTicks++;
+        if (hotmChestTicks > 100) {
+            addLootedChest(hotmTargetChest);
+            hotmTargetChest = null;
+            releaseMovementKeys();
+            hotmState = HotmState.POWDER_GRIND;
+            return;
+        }
+
+        double dist = mc.thePlayer.getDistance(hotmTargetChest.getX() + 0.5, hotmTargetChest.getY() + 0.5, hotmTargetChest.getZ() + 0.5);
+        if (dist > 3.6) {
+            smoothLookAt(hotmTargetChest.getX() + 0.5, hotmTargetChest.getY() + 0.5, hotmTargetChest.getZ() + 0.5);
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), isSafeAhead());
+            KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), mc.thePlayer.isCollidedHorizontally);
+            return;
+        }
+
+        releaseMovementKeys();
+        double sweepX = Math.sin(hotmChestTicks * 0.35) * 0.3;
+        double sweepY = Math.cos(hotmChestTicks * 0.25) * 0.2;
+        smoothLookAt(hotmTargetChest.getX() + 0.5 + sweepX, hotmTargetChest.getY() + 0.5 + sweepY, hotmTargetChest.getZ() + 0.5);
+
+        if (hotmChestTicks % 10 == 1) {
+            mc.playerController.onPlayerRightClick(
+                    mc.thePlayer, mc.theWorld, mc.thePlayer.getHeldItem(),
+                    hotmTargetChest, EnumFacing.UP, new Vec3(0.5, 0.5, 0.5)
+            );
+            mc.thePlayer.swingItem();
+        }
+    }
+
+    private void addLootedChest(BlockPos pos) {
+        if (pos == null) return;
+        if (lootedChests.size() > 200) lootedChests.clear();
+        lootedChests.add(pos);
+    }
+
+    private void handleClaimCommissionState() {
+        hotmGuiWaitTicks++;
+        if (hotmGuiWaitTicks > 120) {
+            if (mc.currentScreen != null) mc.thePlayer.closeScreen();
+            hotmGuiClicks = 0;
+            hotmGuiWaitTicks = 0;
+            activeComm = null;
+            activeCommType = "";
+            activeCommZone = "";
+            hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.SCAN_COMMISSIONS;
+            return;
+        }
+
+        if (mc.currentScreen instanceof GuiChest) {
+            handleCommissionGui((GuiChest) mc.currentScreen);
+            hotmTickCooldown = 14;
+        } else if (mc.currentScreen != null) {
+            mc.thePlayer.closeScreen();
+            hotmTickCooldown = 6;
+        } else {
+            if (useRoyalPigeon()) {
+                hotmTickCooldown = 25;
+            } else if (config.hotmEmissaryFallback) {
+                hotmState = HotmState.NAVIGATE_EMISSARY;
+                hotmStuckTicks = 0;
+                hotmGuiWaitTicks = 0;
+                lastHotmX = mc.thePlayer.posX;
+                lastHotmZ = mc.thePlayer.posZ;
+                hotmTickCooldown = 8;
+            } else {
+                emergencyStopAll("AutoHOTM paused (put Royal Pigeon in hotbar 1-9 or enable Emissary fallback).");
+            }
+        }
+    }
+
+    private void handleNavigateEmissaryState() {
+        if (mc.currentScreen instanceof GuiChest) {
+            releaseMovementKeys();
+            handleCommissionGui((GuiChest) mc.currentScreen);
+            hotmTickCooldown = 14;
+            return;
+        }
+        if (mc.currentScreen != null) {
+            releaseMovementKeys();
+            mc.thePlayer.closeScreen();
+            hotmTickCooldown = 6;
+            return;
+        }
+
+        Entity emissary = findNearestEmissaryNpc(28.0);
+        if (emissary != null) {
+            double dist = mc.thePlayer.getDistanceToEntity(emissary);
+            smoothLookAt(emissary.posX, emissary.posY + 1.4, emissary.posZ);
+            if (dist > 3.5) {
+                boolean safe = isSafeAhead();
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), safe);
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), safe && mc.thePlayer.isCollidedHorizontally);
+
+                double moved = Math.hypot(mc.thePlayer.posX - lastHotmX, mc.thePlayer.posZ - lastHotmZ);
+                lastHotmX = mc.thePlayer.posX;
+                lastHotmZ = mc.thePlayer.posZ;
+                if (moved < 0.03) {
+                    hotmStuckTicks++;
+                    if (hotmStuckTicks > 80) {
+                        releaseMovementKeys();
+                        hotmStuckTicks = 0;
+                        emergencyStopAll("AutoHOTM paused (stuck walking to Emissary NPC).");
+                    }
+                } else {
+                    hotmStuckTicks = 0;
+                }
+                return;
+            }
+            releaseMovementKeys();
+            hotmStuckTicks = 0;
+            mc.playerController.interactWithEntitySendPacket(mc.thePlayer, emissary);
+            hotmTickCooldown = 25;
+            return;
+        }
+
+        // Walk toward saved Emissary/King waypoint or /warp forge to find one
+        if (config.hotmEmissaryWaypoint != null) {
+            Waypoint ew = config.hotmEmissaryWaypoint;
+            double dist = mc.thePlayer.getDistance(ew.x + 0.5, ew.y, ew.z + 0.5);
+            if (dist > 5.0) {
+                smoothLookAt(ew.x + 0.5, ew.y + 1.2, ew.z + 0.5);
+                boolean safe = isSafeAhead();
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindForward.getKeyCode(), safe);
+                KeyBinding.setKeyBindState(mc.gameSettings.keyBindJump.getKeyCode(), safe && mc.thePlayer.isCollidedHorizontally);
+                hotmStuckTicks++;
+                if (hotmStuckTicks < 100) return;
+                hotmStuckTicks = 0;
+                releaseMovementKeys();
+            }
+        }
+
+        if (config.hotmAutoWarp && System.currentTimeMillis() - lastWarpMs > 18000L) {
+            lastWarpMs = System.currentTimeMillis();
+            releaseMovementKeys();
+            sendMsg(EnumChatFormatting.YELLOW + "[AutoHOTM] No Royal Pigeon - warping to /warp forge to find Emissary.");
+            mc.thePlayer.sendChatMessage("/warp forge");
+            hotmTickCooldown = 45;
+        } else {
+            emergencyStopAll("AutoHOTM paused (no Royal Pigeon and no Emissary NPC nearby; set one with /fpmod hotm setemissary).");
+        }
+    }
+
+    private void enterCommissionTaskState() {
+        hotmMiningTicks = 0;
+        hotmStuckTicks = 0;
+        if (isCombatType(activeCommType)) {
+            hotmState = HotmState.EXECUTE_COMBAT;
+        } else {
+            hotmState = HotmState.EXECUTE_MINING;
+        }
+    }
+
+    private boolean isCombatType(String type) {
+        return "GOBLIN".equals(type) || "ICE_WALKER".equals(type)
+                || "AUTOMATON".equals(type) || "SLUDGE".equals(type) || "YOG".equals(type);
+    }
+
+    private boolean isSafeAhead() {
+        double yawRad = Math.toRadians(mc.thePlayer.rotationYaw);
+        double lookX = -Math.sin(yawRad);
+        double lookZ = Math.cos(yawRad);
+        int aheadX = (int) Math.floor(mc.thePlayer.posX + lookX * 1.15);
+        int aheadZ = (int) Math.floor(mc.thePlayer.posZ + lookZ * 1.15);
+        int feetY = (int) Math.floor(mc.thePlayer.posY);
+
+        BlockPos baseCheck = new BlockPos(aheadX, feetY, aheadZ);
+        if (!mc.theWorld.isBlockLoaded(baseCheck)) return false;
+
+        // Lava hazard check
+        for (int dy = -2; dy <= 1; dy++) {
+            BlockPos p = new BlockPos(aheadX, feetY + dy, aheadZ);
+            if (!mc.theWorld.isBlockLoaded(p)) continue;
+            Block b = mc.theWorld.getBlockState(p).getBlock();
+            if (b == Blocks.lava || b == Blocks.flowing_lava) return false;
+        }
+
+        // Cliff drop check: require at least one solid non-lava block within 4 blocks below feet
+        boolean hasGround = false;
+        for (int dy = -1; dy >= -4; dy--) {
+            BlockPos check = new BlockPos(aheadX, feetY + dy, aheadZ);
+            if (!mc.theWorld.isBlockLoaded(check)) continue;
+            if (!mc.theWorld.isAirBlock(check)) {
+                Block b = mc.theWorld.getBlockState(check).getBlock();
+                if (b != Blocks.lava && b != Blocks.flowing_lava) {
+                    hasGround = true;
+                    break;
                 }
             }
         }
-        Scoreboard sb = mc.theWorld.getScoreboard();
-        ScoreObjective obj = sb.getObjectiveInDisplaySlot(1);
-        if (obj != null) {
-            for (Score score : sb.getSortedScores(obj)) {
-                ScorePlayerTeam team = sb.getPlayersTeam(score.getPlayerName());
-                String line = ScorePlayerTeam.formatPlayerName(team, score.getPlayerName());
-                extractCommissionLine(strip(line));
-            }
-        }
+        return hasGround;
     }
 
-    private void extractCommissionLine(String line) {
-        String lower = line.toLowerCase(Locale.ROOT);
-        if (lower.contains("powder") || lower.contains("done") || lower.contains("100%")) return;
-
-        if (lower.contains("titanium")) activeCommType = "TITANIUM";
-        else if (lower.contains("mithril")) activeCommType = "MITHRIL";
-        else if (lower.contains("gemstone") || lower.contains("ruby") || lower.contains("jade") || lower.contains("amber")) activeCommType = "GEMSTONE";
-        else if (lower.contains("goblin")) activeCommType = "GOBLIN";
-        else if (lower.contains("ice walker")) activeCommType = "ICE_WALKER";
-        else if (lower.contains("automaton")) activeCommType = "AUTOMATON";
-
-        if (lower.contains("royal mines")) activeCommZone = "Royal Mines";
-        else if (lower.contains("cliffside")) activeCommZone = "Cliffside Veins";
-        else if (lower.contains("goblin burrows")) activeCommZone = "Goblin Burrows";
-        else if (lower.contains("ice wall")) activeCommZone = "Great Ice Wall";
-    }
-
-    private boolean useRoyalPigeon() {
+    private boolean dropOneJunkStack() {
+        if (mc.thePlayer == null || mc.thePlayer.inventory == null || mc.currentScreen != null) return false;
+        // Check hotbar slots 0..8 first
         for (int i = 0; i < 9; i++) {
             ItemStack s = mc.thePlayer.inventory.getStackInSlot(i);
-            if (s != null && strip(s.getDisplayName()).toLowerCase(Locale.ROOT).contains("royal pigeon")) {
+            if (isRawJunkItem(s)) {
+                int prev = mc.thePlayer.inventory.currentItem;
                 mc.thePlayer.inventory.currentItem = i;
-                mc.playerController.sendUseItem(mc.thePlayer, mc.theWorld, s);
+                mc.thePlayer.dropOneItem(true);
+                mc.thePlayer.inventory.currentItem = prev;
                 return true;
+            }
+        }
+        // Also check main inventory slots 9..35 via player inventory container
+        if (mc.thePlayer.inventoryContainer != null) {
+            for (int i = 9; i < 36; i++) {
+                ItemStack s = mc.thePlayer.inventory.getStackInSlot(i);
+                if (isRawJunkItem(s)) {
+                    mc.playerController.windowClick(mc.thePlayer.inventoryContainer.windowId, i, 1, 4, mc.thePlayer);
+                    return true;
+                }
             }
         }
         return false;
     }
 
-    private void handleCommissionGui(GuiChest gui) {
-        ContainerChest container = (ContainerChest) gui.inventorySlots;
-        IInventory inv = container.getLowerChestInventory();
-        for (int i = 0; i < inv.getSizeInventory(); i++) {
-            ItemStack stack = inv.getStackInSlot(i);
-            if (stack == null) continue;
-            List<String> lore = stack.getTooltip(mc.thePlayer, false);
-            for (String line : lore) {
-                if (strip(line).toLowerCase(Locale.ROOT).contains("click to claim")) {
-                    mc.playerController.windowClick(container.windowId, i, 0, 0, mc.thePlayer);
-                    mc.thePlayer.closeScreen();
-                    activeCommType = "";
-                    hotmState = HotmState.SCAN_COMMISSIONS;
-                    return;
-                }
-            }
-        }
-        mc.thePlayer.closeScreen();
-        activeCommType = "";
-        hotmState = HotmState.SCAN_COMMISSIONS;
+    private boolean isRawJunkItem(ItemStack s) {
+        if (s == null) return false;
+        String n = strip(s.getDisplayName()).toLowerCase(Locale.ROOT).trim();
+        if (n.contains("enchanted") || n.contains("refined") || n.contains("compressed")) return false;
+        return "cobblestone".equals(n) || "stone".equals(n) || "flint".equals(n) || "gravel".equals(n);
     }
 
-    private void handleHotmTreeGui(GuiChest gui) {
-        ContainerChest container = (ContainerChest) gui.inventorySlots;
-        IInventory inv = container.getLowerChestInventory();
-        for (String priorityPerk : config.hotmPerkPriority) {
-            for (int i = 0; i < inv.getSizeInventory(); i++) {
-                ItemStack stack = inv.getStackInSlot(i);
-                if (stack == null) continue;
-                String name = strip(stack.getDisplayName()).toLowerCase(Locale.ROOT);
-                if (name.contains(priorityPerk.toLowerCase(Locale.ROOT))) {
-                    List<String> lore = stack.getTooltip(mc.thePlayer, false);
-                    for (String line : lore) {
-                        if (strip(line).toLowerCase(Locale.ROOT).contains("click to unlock")) {
-                            mc.playerController.windowClick(container.windowId, i, 0, 0, mc.thePlayer);
-                            sendMsg(EnumChatFormatting.GREEN + "[AutoHOTM] Unlocked perk: " + priorityPerk);
-                            mc.thePlayer.closeScreen();
-                            hotmState = HotmState.SCAN_COMMISSIONS;
-                            return;
-                        }
+    private void equipBestMiningTool() {
+        int bestSlot = -1;
+        int bestPriority = -1;
+
+        for (int i = 0; i < 9; i++) {
+            ItemStack s = mc.thePlayer.inventory.getStackInSlot(i);
+            if (s == null) continue;
+            String n = strip(s.getDisplayName()).toLowerCase(Locale.ROOT);
+            int prio = -1;
+            if (n.contains("drill")) {
+                int fuelPct = readDrillFuelPercent(s);
+                if (fuelPct >= 0 && fuelPct < config.hotmMinFuelPercent) {
+                    if (!warnedLowFuel) {
+                        warnedLowFuel = true;
+                        sendMsg(EnumChatFormatting.RED + "[AutoHOTM] Drill fuel low (" + fuelPct + "%)! Looking for backup tool...");
+                    }
+                    prio = 1;
+                } else {
+                    prio = 4;
+                    if (fuelPct >= 0) {
+                        lastFuelPct = fuelPct;
+                        warnedLowFuel = false;
                     }
                 }
+            } else if (n.contains("gauntlet")) {
+                prio = 3;
+            } else if (n.contains("pickonimbus") || n.contains("pickaxe")) {
+                prio = 2;
+            }
+
+            if (prio > bestPriority) {
+                bestPriority = prio;
+                bestSlot = i;
             }
         }
-        mc.thePlayer.closeScreen();
-        hotmState = HotmState.SCAN_COMMISSIONS;
+
+        if (bestSlot != -1) {
+            mc.thePlayer.inventory.currentItem = bestSlot;
+        }
+    }
+
+    private int readDrillFuelPercent(ItemStack stack) {
+        List<String> lore = safeGetTooltip(stack);
+        for (String line : lore) {
+            String clean = strip(line).toLowerCase(Locale.ROOT);
+            Matcher m = FUEL_PATTERN.matcher(clean);
+            if (m.find()) {
+                try {
+                    double cur = Double.parseDouble(m.group(1).replace(",", ""));
+                    double max = Double.parseDouble(m.group(2).replace(",", ""));
+                    if (max > 0) return (int) Math.round((cur / max) * 100.0);
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return -1;
+    }
+
+    private void equipBestWeapon() {
+        for (int i = 0; i < 9; i++) {
+            ItemStack s = mc.thePlayer.inventory.getStackInSlot(i);
+            if (s == null) continue;
+            String n = strip(s.getDisplayName()).toLowerCase(Locale.ROOT);
+            if (n.contains("sword") || n.contains("blade") || n.contains("fury") || n.contains("dagger")
+                    || n.contains("scythe") || n.contains("katana") || n.contains("hyperion")
+                    || n.contains("claymore") || n.contains("livid") || n.contains("aotd")) {
+                mc.thePlayer.inventory.currentItem = i;
+                return;
+            }
+        }
+    }
+
+    private void tryTriggerPickaxeAbility() {
+        long now = System.currentTimeMillis();
+        if (!pickaxeAbilityReady && (now - lastPickaxeAbilityMs) < 122000L) return;
+        ItemStack held = mc.thePlayer.getHeldItem();
+        if (held == null) return;
+        String n = strip(held.getDisplayName()).toLowerCase(Locale.ROOT);
+        if (n.contains("drill") || n.contains("gauntlet") || n.contains("pickaxe") || n.contains("pickonimbus")) {
+            mc.playerController.sendUseItem(mc.thePlayer, mc.theWorld, held);
+            pickaxeAbilityReady = false;
+            lastPickaxeAbilityMs = now;
+        }
+    }
+
+    private double eyeDistanceSqToBlock(BlockPos pos) {
+        Vec3 eye = mc.thePlayer.getPositionEyes(1.0F);
+        double dx = (pos.getX() + 0.5) - eye.xCoord;
+        double dy = (pos.getY() + 0.5) - eye.yCoord;
+        double dz = (pos.getZ() + 0.5) - eye.zCoord;
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    private boolean hasLineOfSight(BlockPos pos) {
+        if (pos == null || mc.thePlayer == null || mc.theWorld == null || !mc.theWorld.isBlockLoaded(pos)) return false;
+        Vec3 eye = mc.thePlayer.getPositionEyes(1.0F);
+        Vec3 center = new Vec3(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+        MovingObjectPosition mop = mc.theWorld.rayTraceBlocks(eye, center, false, true, false);
+        if (mop != null && mop.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK && pos.equals(mop.getBlockPos())) {
+            return true;
+        }
+        // Fallback: test upper and lower face points in case block center is clipped by an adjacent ledge
+        Vec3 topPt = new Vec3(pos.getX() + 0.5, pos.getY() + 0.85, pos.getZ() + 0.5);
+        MovingObjectPosition mopTop = mc.theWorld.rayTraceBlocks(eye, topPt, false, true, false);
+        return mopTop != null && mopTop.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK && pos.equals(mopTop.getBlockPos());
     }
 
     private boolean isBlockExposed(BlockPos pos) {
+        if (pos == null || !mc.theWorld.isBlockLoaded(pos)) return false;
         return mc.theWorld.isAirBlock(pos.up())
                 || mc.theWorld.isAirBlock(pos.down())
                 || mc.theWorld.isAirBlock(pos.north())
@@ -1352,15 +2325,44 @@ public class FakepixelSuite {
                 || mc.theWorld.isAirBlock(pos.west());
     }
 
-    private BlockPos findNearestMiningBlock(String type, int radius) {
+    private BlockPos findBestMiningBlock(String type, int radius) {
         BlockPos playerPos = mc.thePlayer.getPosition();
         BlockPos best = null;
-        double bestDist = Double.MAX_VALUE;
+        double bestScore = Double.MAX_VALUE;
         for (int x = -radius; x <= radius; x++) {
             for (int y = -2; y <= 3; y++) {
                 for (int z = -radius; z <= radius; z++) {
                     BlockPos pos = playerPos.add(x, y, z);
-                    if (isTargetMiningBlock(mc.theWorld.getBlockState(pos), type) && isBlockExposed(pos)) {
+                    if (!mc.theWorld.isBlockLoaded(pos)) continue;
+                    double eyeDistSq = eyeDistanceSqToBlock(pos);
+                    if (eyeDistSq > 20.25) continue;
+                    IBlockState state = mc.theWorld.getBlockState(pos);
+                    if (isTargetMiningBlock(state, type) && hasLineOfSight(pos)) {
+                        double dist = Math.sqrt(eyeDistSq);
+                        double weight = "MITHRIL".equals(type) ? getMithrilWeight(state) : 0.0;
+                        double score = dist + weight;
+                        if (score < bestScore) {
+                            bestScore = score;
+                            best = pos;
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    private BlockPos findNearestExposedVein(String type, int radius) {
+        BlockPos playerPos = mc.thePlayer.getPosition();
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (int x = -radius; x <= radius; x++) {
+            for (int y = -4; y <= 5; y++) {
+                for (int z = -radius; z <= radius; z++) {
+                    BlockPos pos = playerPos.add(x, y, z);
+                    if (!mc.theWorld.isBlockLoaded(pos)) continue;
+                    IBlockState state = mc.theWorld.getBlockState(pos);
+                    if (isTargetMiningBlock(state, type) && isBlockExposed(pos)) {
                         double d = mc.thePlayer.getDistanceSq(pos);
                         if (d < bestDist) {
                             bestDist = d;
@@ -1373,10 +2375,327 @@ public class FakepixelSuite {
         return best;
     }
 
+    private BlockPos findNearestTreasureChest(int radius) {
+        BlockPos best = null;
+        double bestDist = radius * radius;
+        List<TileEntity> tiles = new ArrayList<TileEntity>(mc.theWorld.loadedTileEntityList);
+        for (TileEntity te : tiles) {
+            if (!(te instanceof TileEntityChest)) continue;
+            BlockPos pos = te.getPos();
+            if (pos == null || lootedChests.contains(pos)) continue;
+            double d = mc.thePlayer.getDistanceSq(pos);
+            if (d < bestDist) {
+                bestDist = d;
+                best = pos;
+            }
+        }
+        return best;
+    }
+
+    private Entity findNearestEmissaryNpc(double maxDist) {
+        Entity best = null;
+        double bestDist = maxDist;
+        List<Entity> entities = new ArrayList<Entity>(mc.theWorld.loadedEntityList);
+        for (Entity e : entities) {
+            if (e == null || e == mc.thePlayer || e instanceof EntityArmorStand || !(e instanceof EntityLivingBase)) continue;
+            double d = mc.thePlayer.getDistanceToEntity(e);
+            if (d >= bestDist) continue;
+
+            String n = safeEntityName(e).toLowerCase(Locale.ROOT);
+            boolean match = matchesEmissaryName(n);
+            if (!match) {
+                AxisAlignedBB box = new AxisAlignedBB(e.posX - 1.2, e.posY, e.posZ - 1.2, e.posX + 1.2, e.posY + 3.0, e.posZ + 1.2);
+                List<EntityArmorStand> stands = mc.theWorld.getEntitiesWithinAABB(EntityArmorStand.class, box);
+                for (EntityArmorStand stand : stands) {
+                    if (matchesEmissaryName(safeEntityName(stand).toLowerCase(Locale.ROOT))) {
+                        match = true;
+                        break;
+                    }
+                }
+            }
+            if (match) {
+                bestDist = d;
+                best = e;
+            }
+        }
+        return best;
+    }
+
+    private boolean matchesEmissaryName(String lowerName) {
+        for (String key : EMISSARY_NAMES) {
+            if (lowerName.contains(key)) return true;
+        }
+        return false;
+    }
+
+    private void parseCommissionFromGui(GuiChest gui, List<CommissionTask> outList) {
+        ContainerChest container = getChestContainer(gui);
+        if (container == null) return;
+        IInventory inv = container.getLowerChestInventory();
+        if (inv == null) return;
+        for (int i = 0; i < inv.getSizeInventory(); i++) {
+            ItemStack stack = inv.getStackInSlot(i);
+            if (stack == null) continue;
+            String itemName = strip(stack.getDisplayName());
+            List<String> lore = safeGetTooltip(stack);
+            StringBuilder combined = new StringBuilder(itemName);
+            double pct = 0.0;
+            boolean done = false;
+            boolean hasProgressIndicator = false;
+            for (String line : lore) {
+                String clean = strip(line);
+                String lower = clean.toLowerCase(Locale.ROOT);
+                combined.append(" ").append(clean);
+                if (lower.contains("click to claim") || lower.contains("completed") || lower.contains("100%")) {
+                    done = true;
+                    hasProgressIndicator = true;
+                    pct = 100.0;
+                } else {
+                    Matcher pm = PERCENT_PATTERN.matcher(clean);
+                    if (pm.find()) {
+                        hasProgressIndicator = true;
+                        try {
+                            pct = Double.parseDouble(pm.group(1));
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+            }
+            if (hasProgressIndicator) {
+                addParsedCommission(combined.toString(), pct, done, outList);
+            }
+        }
+    }
+
+    private void parseActiveCommissionsFromHudInto(List<CommissionTask> outList) {
+        if (mc.getNetHandler() != null && mc.getNetHandler().getPlayerInfoMap() != null) {
+            Collection<NetworkPlayerInfo> infos = new ArrayList<NetworkPlayerInfo>(mc.getNetHandler().getPlayerInfoMap());
+            for (NetworkPlayerInfo info : infos) {
+                if (info != null && info.getDisplayName() != null) {
+                    parseCommissionLine(strip(info.getDisplayName().getUnformattedText()), outList);
+                }
+            }
+        }
+        Scoreboard sb = mc.theWorld.getScoreboard();
+        if (sb != null) {
+            ScoreObjective obj = sb.getObjectiveInDisplaySlot(1);
+            if (obj != null) {
+                Collection<Score> scores = new ArrayList<Score>(sb.getSortedScores(obj));
+                for (Score score : scores) {
+                    if (score == null) continue;
+                    ScorePlayerTeam team = sb.getPlayersTeam(score.getPlayerName());
+                    String line = ScorePlayerTeam.formatPlayerName(team, score.getPlayerName());
+                    parseCommissionLine(strip(line), outList);
+                }
+            }
+        }
+    }
+
+    private void parseCommissionLine(String line, List<CommissionTask> outList) {
+        if (line == null || line.isEmpty()) return;
+        String lower = line.toLowerCase(Locale.ROOT);
+        if (lower.contains("powder") && !lower.contains("commission")) return;
+
+        // Require '%' or 'done' on Tab/Scoreboard lines so random player names (e.g. MithrilKing) are never parsed
+        boolean done = lower.contains("done") || lower.contains("100%");
+        double pct = done ? 100.0 : -1.0;
+        if (!done) {
+            Matcher pm = PERCENT_PATTERN.matcher(line);
+            if (pm.find()) {
+                try {
+                    pct = Double.parseDouble(pm.group(1));
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        if (pct < 0.0) return;
+
+        addParsedCommission(line, pct, done, outList);
+    }
+
+    private void addParsedCommission(String text, double pct, boolean done, List<CommissionTask> outList) {
+        String lower = text.toLowerCase(Locale.ROOT);
+        String type = "";
+        if (lower.contains("titanium")) type = "TITANIUM";
+        else if (lower.contains("mithril")) type = "MITHRIL";
+        else if (lower.contains("hard stone")) type = "HARD_STONE";
+        else if (lower.contains("gemstone") || lower.contains("ruby") || lower.contains("jade")
+                || lower.contains("amber") || lower.contains("amethyst") || lower.contains("sapphire") || lower.contains("topaz")) {
+            type = "GEMSTONE";
+        } else if (lower.contains("goblin") && !lower.contains("raid")) type = "GOBLIN";
+        else if (lower.contains("ice walker")) type = "ICE_WALKER";
+        else if (lower.contains("automaton")) type = "AUTOMATON";
+        else if (lower.contains("sludge")) type = "SLUDGE";
+        else if (lower.contains("yog")) type = "YOG";
+
+        if (type.isEmpty()) return;
+
+        String zone = "";
+        if (lower.contains("royal mines")) zone = "Royal Mines";
+        else if (lower.contains("cliffside")) zone = "Cliffside Veins";
+        else if (lower.contains("lava springs")) zone = "Lava Springs";
+        else if (lower.contains("rampart")) zone = "Rampart's Quarry";
+        else if (lower.contains("upper mines")) zone = "Upper Mines";
+        else if (lower.contains("far reserve")) zone = "Far Reserve";
+        else if (lower.contains("goblin burrows")) zone = "Goblin Burrows";
+        else if (lower.contains("ice wall")) zone = "Great Ice Wall";
+
+        for (CommissionTask existing : outList) {
+            if (existing.type.equals(type) && existing.zone.equals(zone)) {
+                if (pct > existing.progressPct) existing.progressPct = pct;
+                if (done) existing.complete = true;
+                return;
+            }
+        }
+        outList.add(new CommissionTask(text.trim(), type, zone, pct, done));
+    }
+
+    private boolean useRoyalPigeon() {
+        if (mc.currentScreen != null) return false;
+        for (int i = 0; i < 9; i++) {
+            ItemStack s = mc.thePlayer.inventory.getStackInSlot(i);
+            if (s != null && strip(s.getDisplayName()).toLowerCase(Locale.ROOT).contains("royal pigeon")) {
+                mc.thePlayer.inventory.currentItem = i;
+                mc.playerController.sendUseItem(mc.thePlayer, mc.theWorld, s);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void handleCommissionGui(GuiChest gui) {
+        ContainerChest container = getChestContainer(gui);
+        if (container == null) return;
+        IInventory inv = container.getLowerChestInventory();
+        if (inv == null) return;
+
+        String title = getChestTitle(gui).toLowerCase(Locale.ROOT);
+        if (!title.contains("commission") && !title.contains("emissary") && !title.contains("king")) {
+            mc.thePlayer.closeScreen();
+            hotmGuiClicks = 0;
+            hotmGuiWaitTicks = 0;
+            hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.SCAN_COMMISSIONS;
+            return;
+        }
+
+        if (hotmGuiClicks < 6) {
+            for (int i = 0; i < inv.getSizeInventory(); i++) {
+                ItemStack stack = inv.getStackInSlot(i);
+                if (stack == null) continue;
+                List<String> lore = safeGetTooltip(stack);
+                for (String line : lore) {
+                    if (strip(line).toLowerCase(Locale.ROOT).contains("click to claim")) {
+                        mc.playerController.windowClick(container.windowId, i, 0, 0, mc.thePlayer);
+                        hotmGuiClicks++;
+                        return;
+                    }
+                }
+            }
+        }
+
+        trackedCommissions.clear();
+        parseCommissionFromGui(gui, trackedCommissions);
+        mc.thePlayer.closeScreen();
+        hotmGuiClicks = 0;
+        hotmGuiWaitTicks = 0;
+        activeComm = null;
+        activeCommType = "";
+        activeCommZone = "";
+        hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.SCAN_COMMISSIONS;
+    }
+
+    // Returns true when finished with the /hotm GUI (closed or cap reached), false if another click cycle is needed
+    private boolean handleHotmTreeGui(GuiChest gui) {
+        ContainerChest container = getChestContainer(gui);
+        if (container == null) return true;
+        IInventory inv = container.getLowerChestInventory();
+        if (inv == null) return true;
+
+        String title = getChestTitle(gui).toLowerCase(Locale.ROOT);
+        if (!title.contains("heart of the mountain")) {
+            return false; // Wait for /hotm menu to load or timeout in caller
+        }
+
+        if (hotmGuiClicks >= 12) {
+            mc.thePlayer.closeScreen();
+            return true;
+        }
+
+        // Pass 1: Unlock any priority perks with Token of the Mountain
+        for (String priorityPerk : config.hotmPerkPriority) {
+            if (priorityPerk == null || priorityPerk.trim().isEmpty()) continue;
+            for (int i = 0; i < inv.getSizeInventory(); i++) {
+                ItemStack stack = inv.getStackInSlot(i);
+                if (stack == null) continue;
+                String name = strip(stack.getDisplayName()).toLowerCase(Locale.ROOT);
+                if (name.contains(priorityPerk.toLowerCase(Locale.ROOT))) {
+                    List<String> lore = safeGetTooltip(stack);
+                    for (String line : lore) {
+                        if (strip(line).toLowerCase(Locale.ROOT).contains("click to unlock")) {
+                            mc.playerController.windowClick(container.windowId, i, 0, 0, mc.thePlayer);
+                            hotmGuiClicks++;
+                            sendMsg(EnumChatFormatting.GREEN + "[AutoHOTM] Unlocked perk: " + priorityPerk);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Auto-spend Mithril/Gemstone powder on priority perks up to configured target levels
+        if (config.hotmAutoSpendPowder) {
+            for (Map.Entry<String, Integer> entry : config.hotmPerkTargetLevels.entrySet()) {
+                String perkName = entry.getKey();
+                Integer targetObj = entry.getValue();
+                if (perkName == null || targetObj == null) continue;
+                int targetLvl = targetObj.intValue();
+                for (int i = 0; i < inv.getSizeInventory(); i++) {
+                    ItemStack stack = inv.getStackInSlot(i);
+                    if (stack == null) continue;
+                    String name = strip(stack.getDisplayName()).toLowerCase(Locale.ROOT);
+                    if (!name.contains(perkName.toLowerCase(Locale.ROOT))) continue;
+
+                    List<String> lore = safeGetTooltip(stack);
+                    int curLvl = 0;
+                    boolean foundLevel = false;
+                    boolean canUpgrade = false;
+                    boolean blocked = false;
+                    for (String line : lore) {
+                        String clean = strip(line).trim().toLowerCase(Locale.ROOT);
+                        if (!foundLevel) {
+                            Matcher lm = PERK_LEVEL_PATTERN.matcher(clean);
+                            if (lm.find()) {
+                                try {
+                                    curLvl = Integer.parseInt(lm.group(1));
+                                    foundLevel = true;
+                                } catch (NumberFormatException ignored) {}
+                            }
+                        }
+                        if (clean.contains("click to upgrade") || clean.contains("right-click to upgrade")) {
+                            canUpgrade = true;
+                        }
+                        if (clean.contains("not enough") || clean.contains("maxed") || clean.contains("locked")) {
+                            blocked = true;
+                        }
+                    }
+
+                    if (canUpgrade && !blocked && curLvl < targetLvl) {
+                        mc.playerController.windowClick(container.windowId, i, 0, 0, mc.thePlayer);
+                        hotmGuiClicks++;
+                        sendMsg(EnumChatFormatting.LIGHT_PURPLE + "[AutoHOTM] Upgraded " + perkName + " (" + (curLvl + 1) + "/" + targetLvl + ")");
+                        return false;
+                    }
+                }
+            }
+        }
+
+        mc.thePlayer.closeScreen();
+        return true;
+    }
+
     private EntityLivingBase findNearestTargetMob(String type, double maxDist) {
         EntityLivingBase best = null;
         double bestDist = maxDist;
-        for (Entity e : mc.theWorld.loadedEntityList) {
+        List<Entity> entities = new ArrayList<Entity>(mc.theWorld.loadedEntityList);
+        for (Entity e : entities) {
             if (!(e instanceof EntityLivingBase) || e == mc.thePlayer || e instanceof EntityArmorStand) continue;
             EntityLivingBase living = (EntityLivingBase) e;
             if (!living.isEntityAlive()) continue;
@@ -1384,8 +2703,7 @@ public class FakepixelSuite {
             double d = mc.thePlayer.getDistanceToEntity(living);
             if (d >= bestDist) continue;
 
-            if (matchesMobType(strip(living.getDisplayName().getUnformattedText()), type)
-                    || hasMatchingArmorStandTag(living, type)) {
+            if (matchesMobType(safeEntityName(living), type) || hasMatchingArmorStandTag(living, type)) {
                 bestDist = d;
                 best = living;
             }
@@ -1400,7 +2718,7 @@ public class FakepixelSuite {
         );
         List<EntityArmorStand> stands = mc.theWorld.getEntitiesWithinAABB(EntityArmorStand.class, box);
         for (EntityArmorStand stand : stands) {
-            if (matchesMobType(strip(stand.getDisplayName().getUnformattedText()), type)) {
+            if (matchesMobType(safeEntityName(stand), type)) {
                 return true;
             }
         }
@@ -1411,7 +2729,9 @@ public class FakepixelSuite {
         String name = cleanName.toLowerCase(Locale.ROOT);
         return ("GOBLIN".equals(type) && name.contains("goblin"))
                 || ("ICE_WALKER".equals(type) && name.contains("ice walker"))
-                || ("AUTOMATON".equals(type) && name.contains("automaton"));
+                || ("AUTOMATON".equals(type) && name.contains("automaton"))
+                || ("SLUDGE".equals(type) && name.contains("sludge"))
+                || ("YOG".equals(type) && name.contains("yog"));
     }
 
     private void smoothLookAt(double tx, double ty, double tz) {
@@ -1425,8 +2745,8 @@ public class FakepixelSuite {
         float yawDiff = wrapAngle(targetYaw - mc.thePlayer.rotationYaw);
         float pitchDiff = targetPitch - mc.thePlayer.rotationPitch;
 
-        mc.thePlayer.rotationYaw += yawDiff * 0.25F;
-        mc.thePlayer.rotationPitch = Math.max(-90.0F, Math.min(90.0F, mc.thePlayer.rotationPitch + pitchDiff * 0.25F));
+        mc.thePlayer.rotationYaw += yawDiff * 0.28F;
+        mc.thePlayer.rotationPitch = Math.max(-90.0F, Math.min(90.0F, mc.thePlayer.rotationPitch + pitchDiff * 0.28F));
     }
 
     private float wrapAngle(float angle) {
@@ -1437,12 +2757,12 @@ public class FakepixelSuite {
     }
 
     // =========================================================================
-    // 3D WORLD RENDERING (MODULES 4 & 5)
+    // 3D WORLD RENDERING (MODULES 4, 5 & 6)
     // =========================================================================
     @SubscribeEvent
     public void onRenderWorldLast(RenderWorldLastEvent event) {
-        if (mc.thePlayer == null || mc.theWorld == null) return;
-        if (!config.miningEnabled && !config.dungeonEnabled) return;
+        if (mc.thePlayer == null || mc.theWorld == null || mc.getRenderManager() == null) return;
+        if (!config.miningEnabled && !config.dungeonEnabled && !config.hotmEnabled) return;
 
         double viewerX = mc.getRenderManager().viewerPosX;
         double viewerY = mc.getRenderManager().viewerPosY;
@@ -1460,24 +2780,60 @@ public class FakepixelSuite {
         if (config.miningEnabled) {
             for (int i = 0; i < config.miningWaypoints.size(); i++) {
                 Waypoint wp = config.miningWaypoints.get(i);
+                if (wp == null) continue;
                 drawBox(wp.x - viewerX, wp.y - viewerY, wp.z - viewerZ, 1.0, 255.0, 0.0F, 1.0F, 1.0F, 0.6F);
                 if (i + 1 < config.miningWaypoints.size()) {
                     Waypoint next = config.miningWaypoints.get(i + 1);
-                    drawLine(wp.x + 0.5 - viewerX, wp.y + 0.5 - viewerY, wp.z + 0.5 - viewerZ,
-                            next.x + 0.5 - viewerX, next.y + 0.5 - viewerY, next.z + 0.5 - viewerZ,
-                            0.0F, 1.0F, 1.0F, 0.8F);
+                    if (next != null) {
+                        drawLine(wp.x + 0.5 - viewerX, wp.y + 0.5 - viewerY, wp.z + 0.5 - viewerZ,
+                                next.x + 0.5 - viewerX, next.y + 0.5 - viewerY, next.z + 0.5 - viewerZ,
+                                0.0F, 1.0F, 1.0F, 0.8F);
+                    }
                 }
             }
             for (BlockPos pos : cachedEspBlocks) {
+                if (pos == null) continue;
                 drawBox(pos.getX() - viewerX, pos.getY() - viewerY, pos.getZ() - viewerZ, 1.0, 1.0, 1.0F, 0.3F, 0.8F, 0.7F);
             }
         }
 
+        if (config.hotmEnabled) {
+            if (hotmTargetBlock != null) {
+                drawBox(hotmTargetBlock.getX() - viewerX, hotmTargetBlock.getY() - viewerY, hotmTargetBlock.getZ() - viewerZ,
+                        1.0, 1.0, 0.1F, 1.0F, 0.2F, 0.95F);
+            }
+            if (hotmSeekBlock != null) {
+                drawBox(hotmSeekBlock.getX() - viewerX, hotmSeekBlock.getY() - viewerY, hotmSeekBlock.getZ() - viewerZ,
+                        1.0, 1.0, 0.0F, 0.8F, 1.0F, 0.85F);
+            }
+            if (hotmTargetChest != null) {
+                drawBox(hotmTargetChest.getX() - viewerX, hotmTargetChest.getY() - viewerY, hotmTargetChest.getZ() - viewerZ,
+                        1.0, 1.0, 1.0F, 0.85F, 0.0F, 0.95F);
+            }
+            List<Waypoint> activeRoute = config.zoneRoutes.get(activeCommZone);
+            if (activeRoute != null && !activeRoute.isEmpty()) {
+                for (int i = 0; i < activeRoute.size(); i++) {
+                    Waypoint wp = activeRoute.get(i);
+                    if (wp == null) continue;
+                    drawBox(wp.x - viewerX, wp.y - viewerY, wp.z - viewerZ, 1.0, 2.0, 0.2F, 0.9F, 1.0F, 0.75F);
+                    if (i + 1 < activeRoute.size()) {
+                        Waypoint next = activeRoute.get(i + 1);
+                        if (next != null) {
+                            drawLine(wp.x + 0.5 - viewerX, wp.y + 1.0 - viewerY, wp.z + 0.5 - viewerZ,
+                                    next.x + 0.5 - viewerX, next.y + 1.0 - viewerY, next.z + 0.5 - viewerZ,
+                                    0.2F, 0.9F, 1.0F, 0.85F);
+                        }
+                    }
+                }
+            }
+        }
+
         if (config.dungeonEnabled) {
-            for (Entity e : mc.theWorld.loadedEntityList) {
+            List<Entity> entities = new ArrayList<Entity>(mc.theWorld.loadedEntityList);
+            for (Entity e : entities) {
                 if (e instanceof EntityArmorStand) {
-                    String name = strip(e.getDisplayName().getUnformattedText());
-                    if (name.contains("✯") || name.contains("Slayer") || name.contains("Shadow Assassin")
+                    String name = safeEntityName(e);
+                    if (name.contains("\u272F") || name.contains("Slayer") || name.contains("Shadow Assassin")
                             || name.contains("Lost Adventurer") || name.contains("Revenant")
                             || name.contains("Tarantula") || name.contains("Sven") || name.contains("Voidgloom")) {
                         double ex = e.lastTickPosX + (e.posX - e.lastTickPosX) * event.partialTicks;
@@ -1489,13 +2845,18 @@ public class FakepixelSuite {
                 }
             }
             if (config.dungeonChestEsp) {
-                for (TileEntity te : mc.theWorld.loadedTileEntityList) {
+                List<TileEntity> tiles = new ArrayList<TileEntity>(mc.theWorld.loadedTileEntityList);
+                for (TileEntity te : tiles) {
                     if (te instanceof TileEntityChest) {
                         BlockPos pos = te.getPos();
-                        drawBox(pos.getX() - viewerX, pos.getY() - viewerY, pos.getZ() - viewerZ, 1.0, 1.0, 1.0F, 0.85F, 0.0F, 0.85F);
+                        if (pos != null) {
+                            drawBox(pos.getX() - viewerX, pos.getY() - viewerY, pos.getZ() - viewerZ, 1.0, 1.0, 1.0F, 0.85F, 0.0F, 0.85F);
+                        }
                     } else if (te instanceof TileEntitySkull) {
                         BlockPos pos = te.getPos();
-                        drawBox(pos.getX() - viewerX, pos.getY() - viewerY, pos.getZ() - viewerZ, 1.0, 1.0, 0.7F, 0.0F, 1.0F, 0.85F);
+                        if (pos != null) {
+                            drawBox(pos.getX() - viewerX, pos.getY() - viewerY, pos.getZ() - viewerZ, 1.0, 1.0, 0.7F, 0.0F, 1.0F, 0.85F);
+                        }
                     }
                 }
             }
@@ -1546,11 +2907,11 @@ public class FakepixelSuite {
     }
 
     // =========================================================================
-    // HUD OVERLAY (READABLE BACKDROP + LIVE STATE + TOP 5 FLIPS)
+    // HUD OVERLAY (READABLE BACKDROP + LIVE STATE + HOTM PANEL + TOP 5 FLIPS)
     // =========================================================================
     @SubscribeEvent
     public void onRenderOverlay(RenderGameOverlayEvent.Text event) {
-        if (!config.hudVisible || mc.gameSettings.showDebugInfo || mc.thePlayer == null) return;
+        if (!config.hudVisible || mc.gameSettings.showDebugInfo || mc.thePlayer == null || mc.fontRendererObj == null) return;
 
         List<String> lines = new ArrayList<String>();
         String abcBadge = config.abcEnabled
@@ -1573,6 +2934,38 @@ public class FakepixelSuite {
         if (config.hotmEnabled) active.append(EnumChatFormatting.BLUE).append("[HOTM:").append(hotmState.name()).append("] ");
         lines.add(active.length() > 0 ? active.toString() : EnumChatFormatting.GRAY + "Suite modules OFF");
 
+        if (config.hotmEnabled) {
+            if (config.hotmPowderGrindMode) {
+                lines.add(EnumChatFormatting.AQUA + "HOTM Mode: Powder Grind (Hard Stone + Chests)");
+            } else {
+                String commLabel = activeCommType.isEmpty() ? "Scanning..." : activeCommType
+                        + (activeCommZone.isEmpty() ? "" : " @ " + activeCommZone)
+                        + (activeComm != null ? String.format(Locale.US, " (%.0f%%)", activeComm.progressPct) : "");
+                lines.add(EnumChatFormatting.AQUA + "HOTM Comm: " + EnumChatFormatting.WHITE + commLabel
+                        + EnumChatFormatting.GRAY + " [" + trackedCommissions.size() + " tracked]");
+            }
+
+            double hotmHrs = hotmStartTimeMs > 0L ? Math.max((System.currentTimeMillis() - hotmStartTimeMs) / 3600000.0, 0.001) : 1.0;
+            long cdRemSec = pickaxeAbilityReady ? 0L : Math.max(0L, (122000L - (System.currentTimeMillis() - lastPickaxeAbilityMs)) / 1000L);
+            String abilityStr = (pickaxeAbilityReady || cdRemSec == 0L)
+                    ? (EnumChatFormatting.GREEN + "READY")
+                    : (EnumChatFormatting.YELLOW + "" + cdRemSec + "s");
+            lines.add(EnumChatFormatting.GRAY + String.format(Locale.US, "Comms: %d (%.1f/hr) | Powder: +%s | Ability: ",
+                    hotmCommsCompleted, hotmCommsCompleted / hotmHrs, formatCoins(hotmSessionPowder)) + abilityStr);
+
+            if (!activeDwarvenEvent.isEmpty() || lastFuelPct >= 0) {
+                StringBuilder extra = new StringBuilder();
+                if (!activeDwarvenEvent.isEmpty()) {
+                    extra.append(EnumChatFormatting.LIGHT_PURPLE).append("Event: ").append(activeDwarvenEvent).append("  ");
+                }
+                if (lastFuelPct >= 0) {
+                    extra.append(lastFuelPct < config.hotmMinFuelPercent ? EnumChatFormatting.RED : EnumChatFormatting.GREEN)
+                         .append("Fuel: ").append(lastFuelPct).append("%");
+                }
+                lines.add(extra.toString().trim());
+            }
+        }
+
         if (config.bazaarEnabled && !bazaarFlips.isEmpty()) {
             lines.add(EnumChatFormatting.YELLOW + "Top 5 Bazaar Flips (Tax " + config.bazaarTaxPercent + "%):");
             List<BazaarFlip> sorted = new ArrayList<BazaarFlip>(bazaarFlips.values());
@@ -1585,18 +2978,20 @@ public class FakepixelSuite {
             int count = Math.min(5, sorted.size());
             for (int i = 0; i < count; i++) {
                 BazaarFlip f = sorted.get(i);
-                lines.add(EnumChatFormatting.GREEN + String.format("%d. %s: +%s (%.1f%% ROI)", i + 1, f.name, formatCoins(f.netProfit), f.roi));
+                lines.add(EnumChatFormatting.GREEN + String.format(Locale.US, "%d. %s: +%s (%.1f%% ROI)", i + 1, f.name, formatCoins(f.netProfit), f.roi));
             }
         }
 
-        int x = config.hudX;
-        int y = config.hudY;
         int maxW = 0;
         for (String line : lines) {
             int w = mc.fontRendererObj.getStringWidth(line);
             if (w > maxW) maxW = w;
         }
         int totalH = lines.size() * 10;
+
+        ScaledResolution sr = new ScaledResolution(mc);
+        int x = Math.max(4, Math.min(Math.max(4, sr.getScaledWidth() - Math.min(maxW + 6, sr.getScaledWidth() - 4)), config.hudX));
+        int y = Math.max(4, Math.min(Math.max(4, sr.getScaledHeight() - Math.min(totalH + 6, sr.getScaledHeight() - 4)), config.hudY));
 
         Gui.drawRect(x - 3, y - 3, x + maxW + 4, y + totalH + 2, 0x80000000);
         int curY = y;
@@ -1627,11 +3022,11 @@ public class FakepixelSuite {
 
             buyField = new GuiTextField(0, this.fontRendererObj, cx - 100, cy - 80, 200, 18);
             buyField.setMaxStringLength(64);
-            buyField.setText(config.abcBuyItem);
+            buyField.setText(config.abcBuyItem != null ? config.abcBuyItem : "");
 
             craftField = new GuiTextField(1, this.fontRendererObj, cx - 100, cy - 48, 200, 18);
             craftField.setMaxStringLength(64);
-            craftField.setText(config.abcCraftItem);
+            craftField.setText(config.abcCraftItem != null ? config.abcCraftItem : "");
 
             this.buttonList.clear();
             btnToggle = new GuiButton(10, cx - 100, cy - 22, 200, 20, "AutoCrafter: " + (config.abcEnabled ? "ON" : "OFF"));
@@ -1664,8 +3059,10 @@ public class FakepixelSuite {
         @Override
         protected void actionPerformed(GuiButton button) {
             if (button.id == 10) {
-                config.abcBuyItem = buyField.getText().trim();
-                config.abcCraftItem = craftField.getText().trim();
+                String b = buyField.getText().trim();
+                String c = craftField.getText().trim();
+                if (!b.isEmpty()) config.abcBuyItem = b;
+                if (!c.isEmpty()) config.abcCraftItem = c;
                 toggleAutoBZ();
                 btnToggle.displayString = "AutoCrafter: " + (config.abcEnabled ? "ON" : "OFF");
             } else if (button.id == 1) {
@@ -1761,6 +3158,7 @@ public class FakepixelSuite {
 
         @Override
         public void processCommand(ICommandSender sender, String[] args) {
+            if (mc.thePlayer == null || mc.theWorld == null) return;
             if (args.length == 0) {
                 sendMsg(EnumChatFormatting.GOLD + "Usage: " + getCommandUsage(sender));
                 return;
@@ -1779,13 +3177,19 @@ public class FakepixelSuite {
                     abcStartTime = System.currentTimeMillis();
                     sendMsg("AutoBZ stats reset.");
                 } else if ("buy".equals(sub) && args.length >= 2) {
-                    config.abcBuyItem = joinArgs(args, 1);
-                    saveConfig();
-                    sendMsg("Buy item set to: " + EnumChatFormatting.AQUA + config.abcBuyItem);
+                    String item = joinArgs(args, 1);
+                    if (!item.isEmpty()) {
+                        config.abcBuyItem = item;
+                        saveConfig();
+                        sendMsg("Buy item set to: " + EnumChatFormatting.AQUA + config.abcBuyItem);
+                    }
                 } else if ("craft".equals(sub) && args.length >= 2) {
-                    config.abcCraftItem = joinArgs(args, 1);
-                    saveConfig();
-                    sendMsg("Craft item set to: " + EnumChatFormatting.GOLD + config.abcCraftItem);
+                    String item = joinArgs(args, 1);
+                    if (!item.isEmpty()) {
+                        config.abcCraftItem = item;
+                        saveConfig();
+                        sendMsg("Craft item set to: " + EnumChatFormatting.GOLD + config.abcCraftItem);
+                    }
                 } else if ("sell".equals(sub) && args.length >= 2) {
                     config.abcAutoSell = "on".equalsIgnoreCase(args[1]);
                     saveConfig();
@@ -1814,11 +3218,11 @@ public class FakepixelSuite {
                     saveConfig();
                     sendMsg("Auto-Stash: " + statusText(config.abcAutoStash));
                 } else if ("delay".equals(sub) && args.length >= 2) {
-                    config.abcDelayTicks = Math.max(2, Integer.parseInt(args[1]));
+                    config.abcDelayTicks = Math.max(2, Math.min(60, Integer.parseInt(args[1])));
                     saveConfig();
                     sendMsg("Click delay set to " + config.abcDelayTicks + " ticks.");
                 } else if ("jitter".equals(sub) && args.length >= 2) {
-                    config.abcJitterTicks = Math.max(0, Integer.parseInt(args[1]));
+                    config.abcJitterTicks = Math.max(0, Math.min(20, Integer.parseInt(args[1])));
                     saveConfig();
                     sendMsg("Click jitter set to " + config.abcJitterTicks + " ticks.");
                 } else if ("hud".equals(sub) && args.length >= 2) {
@@ -1840,18 +3244,9 @@ public class FakepixelSuite {
             }
         }
 
-        private String joinArgs(String[] args, int start) {
-            StringBuilder sb = new StringBuilder();
-            for (int i = start; i < args.length; i++) {
-                if (i > start) sb.append(" ");
-                sb.append(args[i]);
-            }
-            return sb.toString().trim();
-        }
-
         private void loadPreset(String name) {
             Preset p = config.abcPresets.get(name);
-            if (p != null) {
+            if (p != null && p.buyItem != null && p.craftItem != null) {
                 config.abcBuyItem = p.buyItem;
                 config.abcCraftItem = p.craftItem;
                 saveConfig();
@@ -1863,7 +3258,7 @@ public class FakepixelSuite {
     }
 
     // =========================================================================
-    // CLIENT COMMAND 2: /fpmod (6 PROGRESSION MODULES)
+    // CLIENT COMMAND 2: /fpmod (6 PROGRESSION MODULES + FULL HOTM CONTROLS)
     // =========================================================================
     public static class FpmodCommand extends CommandBase {
         @Override
@@ -1888,6 +3283,7 @@ public class FakepixelSuite {
 
         @Override
         public void processCommand(ICommandSender sender, String[] args) {
+            if (mc.thePlayer == null || mc.theWorld == null) return;
             if (args.length == 0) {
                 sendMsg(EnumChatFormatting.GOLD + "Usage: " + getCommandUsage(sender));
                 return;
@@ -1900,18 +3296,18 @@ public class FakepixelSuite {
                     return;
                 }
                 if ("signfilter".equals(sub)) {
-                    config.hideSignSpam = parseToggle(args, config.hideSignSpam);
+                    config.hideSignSpam = parseToggle(args, 1, config.hideSignSpam);
                     saveConfig();
                     sendMsg("Hide Sign Spam Filter: " + statusText(config.hideSignSpam));
                     return;
                 }
                 if ("bz".equals(sub)) {
                     if (args.length >= 3 && "tax".equalsIgnoreCase(args[1])) {
-                        config.bazaarTaxPercent = Double.parseDouble(args[2]);
+                        config.bazaarTaxPercent = Math.max(0.0, Math.min(50.0, Double.parseDouble(args[2])));
                         saveConfig();
                         sendMsg("Bazaar tax set to " + config.bazaarTaxPercent + "%");
                     } else {
-                        config.bazaarEnabled = parseToggle(args, config.bazaarEnabled);
+                        config.bazaarEnabled = parseToggle(args, 1, config.bazaarEnabled);
                         saveConfig();
                         sendMsg("Bazaar Scanner: " + statusText(config.bazaarEnabled));
                     }
@@ -1919,11 +3315,11 @@ public class FakepixelSuite {
                 }
                 if ("ah".equals(sub)) {
                     if (args.length >= 3 && "threshold".equalsIgnoreCase(args[1])) {
-                        config.ahSnipeThresholdPercent = Double.parseDouble(args[2]);
+                        config.ahSnipeThresholdPercent = Math.max(0.0, Math.min(95.0, Double.parseDouble(args[2])));
                         saveConfig();
                         sendMsg("AH Snipe threshold set to " + config.ahSnipeThresholdPercent + "%");
                     } else {
-                        config.ahSniperEnabled = parseToggle(args, config.ahSniperEnabled);
+                        config.ahSniperEnabled = parseToggle(args, 1, config.ahSniperEnabled);
                         saveConfig();
                         sendMsg("AH BIN Sniper: " + statusText(config.ahSniperEnabled));
                     }
@@ -1932,7 +3328,7 @@ public class FakepixelSuite {
                 if ("farm".equals(sub)) {
                     if (args.length >= 4 && "config".equalsIgnoreCase(args[1])) {
                         config.farmYaw = Float.parseFloat(args[2]);
-                        config.farmPitch = Float.parseFloat(args[3]);
+                        config.farmPitch = Math.max(-90.0F, Math.min(90.0F, Float.parseFloat(args[3])));
                         saveConfig();
                         sendMsg("Farm angles set to Yaw=" + config.farmYaw + ", Pitch=" + config.farmPitch);
                     } else if (args.length >= 3 && "mode".equalsIgnoreCase(args[1])) {
@@ -1940,11 +3336,7 @@ public class FakepixelSuite {
                         saveConfig();
                         sendMsg("Farm movement mode: " + (config.farmUseWS ? "W/S" : "A/D"));
                     } else {
-                        config.farmingEnabled = parseToggle(args, config.farmingEnabled);
-                        if (config.farmingEnabled) resetFarmState();
-                        else releaseMovementKeys();
-                        saveConfig();
-                        sendMsg("Farming Macro: " + statusText(config.farmingEnabled));
+                        setFarmingEnabled(parseToggle(args, 1, config.farmingEnabled));
                     }
                     return;
                 }
@@ -1958,7 +3350,7 @@ public class FakepixelSuite {
                         saveConfig();
                         sendMsg("Mining Auto-Mine: " + statusText(config.miningAutoMine));
                     } else {
-                        config.miningEnabled = parseToggle(args, config.miningEnabled);
+                        config.miningEnabled = parseToggle(args, 1, config.miningEnabled);
                         if (!config.miningEnabled && miningHoldingAttack) {
                             releaseMovementKeys();
                             miningHoldingAttack = false;
@@ -1969,21 +3361,13 @@ public class FakepixelSuite {
                     return;
                 }
                 if ("dungeon".equals(sub)) {
-                    config.dungeonEnabled = parseToggle(args, config.dungeonEnabled);
+                    config.dungeonEnabled = parseToggle(args, 1, config.dungeonEnabled);
                     saveConfig();
                     sendMsg("Dungeons & Slayers ESP: " + statusText(config.dungeonEnabled));
                     return;
                 }
                 if ("hotm".equals(sub)) {
-                    config.hotmEnabled = parseToggle(args, config.hotmEnabled);
-                    hotmState = config.hotmEnabled ? HotmState.SCAN_COMMISSIONS : HotmState.IDLE;
-                    if (!config.hotmEnabled) releaseMovementKeys();
-                    else {
-                        activeCommType = "";
-                        activeCommZone = "";
-                    }
-                    saveConfig();
-                    sendMsg("Auto HOTM Bot: " + statusText(config.hotmEnabled));
+                    handleHotmCommand(args);
                     return;
                 }
                 if ("wp".equals(sub) && args.length >= 2) {
@@ -2000,7 +3384,7 @@ public class FakepixelSuite {
                     } else if ("list".equals(action)) {
                         sendMsg("Mining Waypoints (" + config.miningWaypoints.size() + "):");
                         for (Waypoint w : config.miningWaypoints) {
-                            sendMsg(" - " + w.name + ": " + w.x + ", " + w.y + ", " + w.z);
+                            if (w != null) sendMsg(" - " + w.name + ": " + w.x + ", " + w.y + ", " + w.z);
                         }
                     }
                     return;
@@ -2018,24 +3402,173 @@ public class FakepixelSuite {
             }
         }
 
-        private boolean parseToggle(String[] args, boolean current) {
-            if (args.length < 2) return !current;
-            if ("on".equalsIgnoreCase(args[1])) return true;
-            if ("off".equalsIgnoreCase(args[1])) return false;
+        private void handleHotmCommand(String[] args) {
+            if (args.length == 1 || "on".equalsIgnoreCase(args[1]) || "off".equalsIgnoreCase(args[1])) {
+                toggleAutoHOTM(parseToggle(args, 1, config.hotmEnabled));
+                return;
+            }
+            String action = args[1].toLowerCase(Locale.ROOT);
+            if ("status".equals(action)) {
+                sendMsg("HOTM Bot: " + statusText(config.hotmEnabled) + " [" + hotmState.name() + "] | Mode: "
+                        + (config.hotmPowderGrindMode ? "PowderGrind" : "Commissions")
+                        + " | Mithril: " + config.hotmMithrilMode
+                        + " | Comms: " + hotmCommsCompleted + " | Powder: +" + formatCoins(hotmSessionPowder));
+                for (CommissionTask t : trackedCommissions) {
+                    sendMsg(" - " + t.type + (t.zone.isEmpty() ? "" : " @ " + t.zone) + String.format(Locale.US, " (%.0f%%)", t.progressPct));
+                }
+            } else if ("powder".equals(action)) {
+                config.hotmPowderGrindMode = parseToggle(args, 2, config.hotmPowderGrindMode);
+                saveConfig();
+                if (config.hotmEnabled) {
+                    hotmTargetBlock = null;
+                    hotmSeekBlock = null;
+                    hotmTargetChest = null;
+                    releaseMovementKeys();
+                    hotmState = config.hotmPowderGrindMode ? HotmState.POWDER_GRIND : HotmState.SCAN_COMMISSIONS;
+                }
+                sendMsg("HOTM Powder Grind Mode: " + statusText(config.hotmPowderGrindMode));
+            } else if ("upgrade".equals(action)) {
+                if (config.hotmEnabled) {
+                    pendingHotmUpgrade = true;
+                    sendMsg("Scheduled /hotm perk unlock & powder upgrade.");
+                } else {
+                    oneShotHotmUpgrade = true;
+                    oneShotUpgradeTicks = 0;
+                    oneShotUpgradeCooldown = 15;
+                    hotmGuiClicks = 0;
+                    mc.thePlayer.sendChatMessage("/hotm");
+                    sendMsg("Opening /hotm for one-shot perk unlock & powder upgrade...");
+                }
+            } else if ("autospend".equals(action)) {
+                config.hotmAutoSpendPowder = parseToggle(args, 2, config.hotmAutoSpendPowder);
+                saveConfig();
+                sendMsg("HOTM Auto-Spend Powder: " + statusText(config.hotmAutoSpendPowder));
+            } else if ("mithrilmode".equals(action) && args.length >= 3) {
+                String m = args[2].toLowerCase(Locale.ROOT);
+                if ("fast".equals(m) || "xp".equals(m) || "balanced".equals(m)) {
+                    config.hotmMithrilMode = m;
+                    saveConfig();
+                    sendMsg("HOTM Mithril Priority set to: " + EnumChatFormatting.AQUA + m);
+                } else {
+                    sendMsg(EnumChatFormatting.RED + "Use: /fpmod hotm mithrilmode <fast|xp|balanced>");
+                }
+            } else if ("setwp".equals(action) && args.length >= 3) {
+                String zone = joinArgs(args, 2);
+                if (!zone.isEmpty()) {
+                    BlockPos p = mc.thePlayer.getPosition();
+                    config.zoneWaypoints.put(zone, new Waypoint(zone, p.getX(), p.getY(), p.getZ()));
+                    saveConfig();
+                    sendMsg("Saved HOTM waypoint '" + zone + "' at " + p.getX() + ", " + p.getY() + ", " + p.getZ());
+                }
+            } else if ("addnode".equals(action) && args.length >= 3) {
+                String zone = joinArgs(args, 2);
+                if (!zone.isEmpty()) {
+                    BlockPos p = mc.thePlayer.getPosition();
+                    List<Waypoint> nodes = config.zoneRoutes.get(zone);
+                    if (nodes == null) {
+                        nodes = new ArrayList<Waypoint>();
+                        config.zoneRoutes.put(zone, nodes);
+                    }
+                    nodes.add(new Waypoint(zone + "#" + (nodes.size() + 1), p.getX(), p.getY(), p.getZ()));
+                    saveConfig();
+                    sendMsg("Added node #" + nodes.size() + " to route '" + zone + "' at " + p.getX() + ", " + p.getY() + ", " + p.getZ());
+                }
+            } else if ("clearroute".equals(action) && args.length >= 3) {
+                String zone = joinArgs(args, 2);
+                config.zoneRoutes.remove(zone);
+                saveConfig();
+                sendMsg("Cleared chained route for '" + zone + "'.");
+            } else if ("setemissary".equals(action)) {
+                BlockPos p = mc.thePlayer.getPosition();
+                config.hotmEmissaryWaypoint = new Waypoint("Emissary", p.getX(), p.getY(), p.getZ());
+                saveConfig();
+                sendMsg("Saved Emissary/King waypoint at " + p.getX() + ", " + p.getY() + ", " + p.getZ());
+            } else if ("routes".equals(action)) {
+                sendMsg("Zone Waypoints (" + config.zoneWaypoints.size() + "): " + config.zoneWaypoints.keySet());
+                sendMsg("Chained Routes (" + config.zoneRoutes.size() + "): " + config.zoneRoutes.keySet());
+            } else if ("ignorefull".equals(action)) {
+                config.hotmIgnoreFullInv = parseToggle(args, 2, config.hotmIgnoreFullInv);
+                saveConfig();
+                sendMsg("HOTM Ignore Full Inventory: " + statusText(config.hotmIgnoreFullInv));
+            } else if ("dropjunk".equals(action)) {
+                config.hotmDropJunk = parseToggle(args, 2, config.hotmDropJunk);
+                saveConfig();
+                sendMsg("HOTM Auto-Drop Cobble/Stone/Flint/Gravel: " + statusText(config.hotmDropJunk));
+            } else if ("autowarp".equals(action)) {
+                config.hotmAutoWarp = parseToggle(args, 2, config.hotmAutoWarp);
+                saveConfig();
+                sendMsg("HOTM Auto /warp forge recovery: " + statusText(config.hotmAutoWarp));
+            } else if ("emissary".equals(action)) {
+                config.hotmEmissaryFallback = parseToggle(args, 2, config.hotmEmissaryFallback);
+                saveConfig();
+                sendMsg("HOTM No-Pigeon Emissary Fallback: " + statusText(config.hotmEmissaryFallback));
+            } else if ("reset".equals(action)) {
+                hotmCommsCompleted = 0;
+                hotmSessionPowder = 0L;
+                hotmStartTimeMs = System.currentTimeMillis();
+                lootedChests.clear();
+                sendMsg("HOTM session stats reset.");
+            } else {
+                sendMsg(EnumChatFormatting.GOLD + "HOTM cmds: /fpmod hotm <on|off|status|powder|upgrade|autospend|mithrilmode|setwp|addnode|clearroute|setemissary|routes|ignorefull|dropjunk|autowarp|emissary|reset>");
+            }
+        }
+
+        private boolean parseToggle(String[] args, int idx, boolean current) {
+            if (args.length <= idx) return !current;
+            if ("on".equalsIgnoreCase(args[idx])) return true;
+            if ("off".equalsIgnoreCase(args[idx])) return false;
             return !current;
         }
     }
 
     // =========================================================================
-    // HELPERS & JSON CONFIG
+    // SAFE HELPERS & JSON CONFIG
     // =========================================================================
+    private static ContainerChest getChestContainer(GuiChest gui) {
+        if (gui == null || !(gui.inventorySlots instanceof ContainerChest)) return null;
+        return (ContainerChest) gui.inventorySlots;
+    }
+
+    private static List<String> safeGetTooltip(ItemStack stack) {
+        if (stack == null || mc.thePlayer == null) return Collections.emptyList();
+        try {
+            List<String> tip = stack.getTooltip(mc.thePlayer, false);
+            return tip != null ? tip : Collections.<String>emptyList();
+        } catch (Exception ignored) {
+            return Collections.emptyList();
+        }
+    }
+
+    private static String safeEntityName(Entity e) {
+        if (e == null) return "";
+        try {
+            IChatComponent comp = e.getDisplayName();
+            if (comp != null) {
+                return strip(comp.getUnformattedText());
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private static String joinArgs(String[] args, int start) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = start; i < args.length; i++) {
+            if (i > start) sb.append(" ");
+            sb.append(args[i]);
+        }
+        return sb.toString().trim();
+    }
+
     private static String strip(String s) {
         return s == null ? "" : EnumChatFormatting.getTextWithoutFormattingCodes(s);
     }
 
     private static String getChestTitle(GuiChest gui) {
-        ContainerChest c = (ContainerChest) gui.inventorySlots;
-        return strip(c.getLowerChestInventory().getDisplayName().getUnformattedText());
+        ContainerChest c = getChestContainer(gui);
+        if (c == null) return "";
+        IInventory inv = c.getLowerChestInventory();
+        if (inv == null || inv.getDisplayName() == null) return "";
+        return strip(inv.getDisplayName().getUnformattedText());
     }
 
     private static double extractAfterColon(String text) {
@@ -2067,9 +3600,11 @@ public class FakepixelSuite {
     }
 
     private static String formatCoins(double val) {
-        if (val >= 1_000_000) return String.format("%.2fM", val / 1_000_000.0);
-        if (val >= 1_000) return String.format("%.1fK", val / 1_000.0);
-        return String.format("%.1f", val);
+        double abs = Math.abs(val);
+        String sign = val < 0 ? "-" : "";
+        if (abs >= 1_000_000) return sign + String.format(Locale.US, "%.2fM", abs / 1_000_000.0);
+        if (abs >= 1_000) return sign + String.format(Locale.US, "%.1fK", abs / 1_000.0);
+        return sign + String.format(Locale.US, "%.1f", abs);
     }
 
     private static String statusText(boolean on) {
@@ -2083,33 +3618,46 @@ public class FakepixelSuite {
     }
 
     private static void loadConfig() {
+        FileReader reader = null;
         try {
-            if (configFile.exists()) {
-                FileReader reader = new FileReader(configFile);
+            if (configFile != null && configFile.exists()) {
+                reader = new FileReader(configFile);
                 Config loaded = GSON.fromJson(reader, Config.class);
-                reader.close();
                 if (loaded != null) config = loaded;
             } else {
                 saveConfig();
             }
         } catch (Exception e) {
             config = new Config();
+        } finally {
+            if (reader != null) {
+                try { reader.close(); } catch (IOException ignored) {}
+            }
         }
         config.ensureDefaults();
     }
 
     private static void saveConfig() {
+        if (configFile == null) return;
+        FileWriter writer = null;
         try {
-            if (!configFile.getParentFile().exists()) configFile.getParentFile().mkdirs();
-            FileWriter writer = new FileWriter(configFile);
+            File parent = configFile.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            writer = new FileWriter(configFile);
             GSON.toJson(config, writer);
-            writer.close();
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        } finally {
+            if (writer != null) {
+                try { writer.close(); } catch (IOException ignored) {}
+            }
+        }
     }
 
     public static class Preset {
         public String buyItem;
         public String craftItem;
+
+        public Preset() {}
 
         public Preset(String buyItem, String craftItem) {
             this.buyItem = buyItem;
@@ -2125,6 +3673,8 @@ public class FakepixelSuite {
         public double roi;
         public double volume;
 
+        public BazaarFlip() {}
+
         public BazaarFlip(String name, double sellOffer, double buyOrder, double netProfit, double roi, double volume) {
             this.name = name;
             this.sellOffer = sellOffer;
@@ -2138,6 +3688,8 @@ public class FakepixelSuite {
     public static class Waypoint {
         public String name;
         public int x, y, z;
+
+        public Waypoint() {}
 
         public Waypoint(String name, int x, int y, int z) {
             this.name = name;
@@ -2194,18 +3746,30 @@ public class FakepixelSuite {
         // Dungeon config
         public boolean dungeonChestEsp = true;
 
-        // HOTM config
+        // HOTM v6.2.1 config
+        public boolean hotmPowderGrindMode = false;
+        public String hotmMithrilMode = "fast";
+        public boolean hotmAutoSpendPowder = true;
+        public int hotmUpgradeEveryNComms = 5;
+        public boolean hotmAutoWarp = true;
+        public boolean hotmEmissaryFallback = true;
+        public boolean hotmIgnoreFullInv = false;
+        public boolean hotmDropJunk = false;
+        public int hotmMinFuelPercent = 5;
+        public Waypoint hotmEmissaryWaypoint = null;
         public List<String> hotmPerkPriority = new ArrayList<String>(Arrays.asList(
-                "Mining Speed", "Mining Fortune", "Titanium Insanium", "Daily Powder", "Mole", "Peak of the Mountain"
+                "Mining Speed", "Mining Fortune", "Titanium Insanium", "Daily Powder",
+                "Efficient Miner", "Mole", "Great Explorer", "Powder Buff", "Peak of the Mountain"
         ));
+        public Map<String, Integer> hotmPerkTargetLevels = new LinkedHashMap<String, Integer>();
         public Map<String, Waypoint> zoneWaypoints = new HashMap<String, Waypoint>();
+        public Map<String, List<Waypoint>> zoneRoutes = new HashMap<String, List<Waypoint>>();
 
         public Config() {
             ensureDefaults();
         }
 
         public void ensureDefaults() {
-            // Always start with active automation safely OFF on client launch
             abcEnabled = false;
             farmingEnabled = false;
             hotmEnabled = false;
@@ -2213,26 +3777,68 @@ public class FakepixelSuite {
 
             if (abcBuyItem == null || abcBuyItem.trim().isEmpty()) abcBuyItem = "Enchanted Blaze Powder";
             if (abcCraftItem == null || abcCraftItem.trim().isEmpty()) abcCraftItem = "Enchanted Blaze Rod";
-            if (abcDelayTicks < 2) abcDelayTicks = 8;
-            if (abcJitterTicks < 0) abcJitterTicks = 3;
+            if (abcDelayTicks < 2 || abcDelayTicks > 60) abcDelayTicks = 8;
+            if (abcJitterTicks < 0 || abcJitterTicks > 20) abcJitterTicks = 3;
+            if (bazaarTaxPercent < 0.0 || bazaarTaxPercent > 50.0) bazaarTaxPercent = 1.25;
+            if (ahTaxPercent < 0.0 || ahTaxPercent > 50.0) ahTaxPercent = 2.0;
+            if (ahSnipeThresholdPercent < 0.0 || ahSnipeThresholdPercent > 95.0) ahSnipeThresholdPercent = 15.0;
+            if (farmStuckThresholdTicks < 5) farmStuckThresholdTicks = 15;
+            if (farmLaneMaxTicks < 20) farmLaneMaxTicks = 400;
             if (miningEspRadius < 4 || miningEspRadius > 24) miningEspRadius = 14;
+            if (hotmMithrilMode == null || hotmMithrilMode.trim().isEmpty()) hotmMithrilMode = "fast";
+            if (hotmUpgradeEveryNComms < 1) hotmUpgradeEveryNComms = 5;
+            if (hotmMinFuelPercent < 1 || hotmMinFuelPercent > 50) hotmMinFuelPercent = 5;
 
             if (abcPresets == null) abcPresets = new HashMap<String, Preset>();
             if (!abcPresets.containsKey("blaze")) {
                 abcPresets.put("blaze", new Preset("Enchanted Blaze Powder", "Enchanted Blaze Rod"));
             }
             if (miningWaypoints == null) miningWaypoints = new ArrayList<Waypoint>();
+            removeNulls(miningWaypoints);
+
             if (hotmPerkPriority == null) {
                 hotmPerkPriority = new ArrayList<String>(Arrays.asList(
-                        "Mining Speed", "Mining Fortune", "Titanium Insanium", "Daily Powder", "Mole", "Peak of the Mountain"
+                        "Mining Speed", "Mining Fortune", "Titanium Insanium", "Daily Powder",
+                        "Efficient Miner", "Mole", "Great Explorer", "Powder Buff", "Peak of the Mountain"
                 ));
             }
+            removeNulls(hotmPerkPriority);
+
+            if (hotmPerkTargetLevels == null) {
+                hotmPerkTargetLevels = new LinkedHashMap<String, Integer>();
+            }
+            if (hotmPerkTargetLevels.isEmpty()) {
+                hotmPerkTargetLevels.put("Mining Speed", 30);
+                hotmPerkTargetLevels.put("Mining Fortune", 30);
+                hotmPerkTargetLevels.put("Titanium Insanium", 25);
+                hotmPerkTargetLevels.put("Daily Powder", 20);
+                hotmPerkTargetLevels.put("Efficient Miner", 40);
+                hotmPerkTargetLevels.put("Mole", 51);
+                hotmPerkTargetLevels.put("Great Explorer", 20);
+                hotmPerkTargetLevels.put("Powder Buff", 20);
+                hotmPerkTargetLevels.put("Peak of the Mountain", 5);
+            }
             if (zoneWaypoints == null) zoneWaypoints = new HashMap<String, Waypoint>();
-            if (zoneWaypoints.isEmpty()) {
-                zoneWaypoints.put("Royal Mines", new Waypoint("Royal Mines", 130, 154, 30));
-                zoneWaypoints.put("Cliffside Veins", new Waypoint("Cliffside Veins", 40, 128, 40));
-                zoneWaypoints.put("Goblin Burrows", new Waypoint("Goblin Burrows", -130, 144, 140));
-                zoneWaypoints.put("Great Ice Wall", new Waypoint("Great Ice Wall", 0, 128, 160));
+            if (!zoneWaypoints.containsKey("Royal Mines")) zoneWaypoints.put("Royal Mines", new Waypoint("Royal Mines", 130, 154, 30));
+            if (!zoneWaypoints.containsKey("Cliffside Veins")) zoneWaypoints.put("Cliffside Veins", new Waypoint("Cliffside Veins", 40, 128, 40));
+            if (!zoneWaypoints.containsKey("Goblin Burrows")) zoneWaypoints.put("Goblin Burrows", new Waypoint("Goblin Burrows", -130, 144, 140));
+            if (!zoneWaypoints.containsKey("Great Ice Wall")) zoneWaypoints.put("Great Ice Wall", new Waypoint("Great Ice Wall", 0, 128, 160));
+            if (!zoneWaypoints.containsKey("Lava Springs")) zoneWaypoints.put("Lava Springs", new Waypoint("Lava Springs", 60, 197, -15));
+            if (!zoneWaypoints.containsKey("Rampart's Quarry")) zoneWaypoints.put("Rampart's Quarry", new Waypoint("Rampart's Quarry", -100, 150, -20));
+            if (!zoneWaypoints.containsKey("Upper Mines")) zoneWaypoints.put("Upper Mines", new Waypoint("Upper Mines", -130, 174, -50));
+            if (!zoneWaypoints.containsKey("Far Reserve")) zoneWaypoints.put("Far Reserve", new Waypoint("Far Reserve", -160, 148, 15));
+
+            if (zoneRoutes == null) zoneRoutes = new HashMap<String, List<Waypoint>>();
+            for (List<Waypoint> route : zoneRoutes.values()) {
+                if (route != null) removeNulls(route);
+            }
+        }
+
+        private static <T> void removeNulls(List<T> list) {
+            if (list == null) return;
+            Iterator<T> it = list.iterator();
+            while (it.hasNext()) {
+                if (it.next() == null) it.remove();
             }
         }
     }
